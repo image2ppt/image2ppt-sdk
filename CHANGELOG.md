@@ -3,6 +3,86 @@
 All notable changes to the image2ppt SDKs (Python + TypeScript) are documented
 here. The two clients share a single version number.
 
+## 0.9.0
+
+Requires the service release that raises these limits. Upgrade only after it: against
+an older service, a submission between the old and the new limits fails.
+
+### Changed
+
+- **Both clients** — the local pre-flight checks follow the API's new limits:
+  - up to **100 pages** per job (was 50) — or, with `pages`, 100 pages selected;
+  - up to **200MB** of file content in one request (was 90MB);
+  - per file, **35MB for an image** (after client-side compression, as before) and
+    **200MB for a PDF** (was 35MB for every file). A 40MB PDF is now fine; an image
+    still over 35MB after compression is still refused;
+  - up to **100 links** per `submit_urls()` / `submitUrls()` call (was 50).
+- **Both clients** — auto-batching (`submit_all` / `convert_all`, `submitAll` /
+  `convertAll`, `plan_batches` / `planBatches`) now fills a batch up to 100 images
+  and 180MB (was 50 and 80MB), keeping its margin under the 200MB request limit.
+- **Both clients** — new constants `MAX_IMAGE_FILE_BYTES` and `MAX_PDF_FILE_BYTES`.
+  `MAX_FILE_BYTES` stays, as the image cap. `check_file_size` / `checkFileSize`
+  take an optional third argument saying whether the file is a PDF; without it, a
+  path ending in `.pdf` is judged as one.
+- **Both clients** — a submission waits at least **900 seconds** for its answer once
+  the whole request has been sent, whatever `timeout` / `timeoutMs` is (a submission
+  by URL waited 180 seconds; an upload waited `timeout`). The service may take
+  minutes before it answers: it downloads every link first, and the answer to a large
+  upload can take minutes too. Sending the body is not part of that wait — an
+  upload is still given up on after `timeout` / `timeoutMs` with no data moving.
+- **Both clients** — waiting out `IDEMPOTENCY_KEY_IN_PROGRESS` (an earlier attempt the
+  service is still working on) may now take up to 900 seconds (was 3 minutes); it is
+  still also limited to 10 such answers. Since every attempt sends the files again,
+  the waits are at least 100 seconds each (longer if `Retry-After` asks for it), so
+  the 9 waits between them cover the whole 900 seconds. The up to 2 resends after a
+  dropped connection, a timeout or a 5xx are counted separately, so one call sends
+  its request at most 12 times. This waiting is not taken from `rate_limit_max_wait`
+  / `rateLimitMaxWaitMs`: it guards against a second job, not against rate limits.
+
+### Fixed
+
+- **Python** — a slow upload that kept moving was cut off once it had been sending
+  for longer than `timeout` (60 seconds by default) in total, so a large upload over
+  a modest link failed and was retried to no effect. `timeout` now bounds only a
+  stall, as documented and as in the Node SDK. The upload is also streamed: a PDF is
+  read from disk as it goes out instead of being copied into memory first, and a PDF
+  that changes while it is being sent raises `Image2PPTError` with
+  `code="FILE_CHANGED"`.
+- **Python** — an upload that stalls is reported as `APITimeoutError`, as the README
+  says, rather than as a plain `APIConnectionError`.
+- **Both clients** — a 429 that answers a *resend* of a submission (after a dropped
+  connection, a timeout or a 5xx) is no longer raised as if nothing had been taken:
+  the earlier attempt may already have created the job. It is now waited out like
+  `IDEMPOTENCY_KEY_IN_PROGRESS` and resent under the same key, sharing its limits
+  (10 such answers / 900 seconds). If it still fails, the `RateLimitedError` carries
+  the key and its message says an earlier attempt may have created the job — resend
+  with that key, not without it. `submit_all` / `submitAll` no longer retry such an
+  error as an ordinary 429: since a batch's request cannot be rebuilt by the caller,
+  its message says to look for the job with `list_jobs()` / `listJobs()` first, and
+  the error carries the batch's files as `batch_paths` / `batchPaths` (new). A 429
+  to the first attempt is raised as before.
+- **TypeScript** — `submitAll` / `convertAll` check each batch against the limits
+  again just before sending it, as the Python client does.
+- **Both clients** — a file named as a PDF that is over 35MB but does not start with
+  `%PDF-` is refused locally with `InvalidFileError` (`code="INVALID_FILE"`) before
+  anything is uploaded; only a PDF may be larger than an image, and the server
+  rejects such a file however it is submitted.
+
+### Added
+
+- **Both clients** — optional rendering of PDFs too large to send. Install the
+  optional renderer — `pip install "image2ppt[pdf]"` (pypdfium2) or
+  `npm install @hyzyla/pdfium@^2.1.13` (PDFium as WebAssembly, an optional peer
+  dependency) — and a submission that would not fit (a PDF over 200MB, or more than
+  200MB in total) is no longer refused: the client renders PDF pages into images at
+  2000px on the long edge, prepares them like any other image, and sends those.
+  Only when needed, largest PDF first, and only until it fits; a PDF that fits is
+  always sent as it is. Pages are counted before anything is rendered. With
+  `pages`, files with nothing selected are not uploaded, only the selected pages are
+  rendered, and the `pages` sent is renumbered to match. `submit_all` / `submitAll` render
+  a PDF over 200MB the same way and batch its pages as images. Without the renderer
+  nothing changes, except that the size error now mentions it.
+
 ## 0.8.0
 
 ### Changed

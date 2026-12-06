@@ -155,8 +155,9 @@ export class AuthenticationError extends Image2PPTError {}
 /**
  * A file was rejected (400), or the request carried too much file content.
  *
- * Raised for an unsupported format, a single file over the 35MB per-file limit, or
- * a request whose files add up to more than the 90MB per-request limit
+ * Raised for an unsupported format, a single file over its per-file limit (35MB for
+ * an image, 200MB for a PDF), or a request whose files add up to more than the 200MB
+ * per-request limit
  * (413 `PAYLOAD_TOO_LARGE`). The client raises the `PAYLOAD_TOO_LARGE` case
  * locally, before uploading anything.
  */
@@ -208,7 +209,7 @@ export class InvalidAspectRatioError extends Image2PPTError {}
  */
 export class PageRateExceededError extends Image2PPTError {}
 
-/** The submission exceeds the 50-page-per-job limit (400 TOO_MANY_SLIDES). */
+/** The submission exceeds the 100-page-per-job limit (400 TOO_MANY_SLIDES). */
 export class TooManySlidesError extends Image2PPTError {}
 
 /** Not enough available credits to cover the submission (402). */
@@ -279,7 +280,7 @@ export class PagesOutOfRangeError extends InvalidPagesError {}
 
 /**
  * A request parameter has the wrong type or value (400 `INVALID_PARAMETER`, or
- * `INVALID_JSON` for a body that is not a JSON object). Thrown for more than 50
+ * `INVALID_JSON` for a body that is not a JSON object). Thrown for more than 100
  * `urls`, and by `listJobs` for a bad `limit`, `cursor`, `createdFrom` or
  * `createdTo` — the `message` says which.
  */
@@ -335,9 +336,22 @@ export class OutputExpiredError extends Image2PPTError {}
  * concurrently active jobs — and both are handled the same way: wait, then try the
  * same submission again. `submitAll` / `convertAll` do that for you; if one of
  * them gives up, `submittedJobs` holds the jobs already created.
+ *
+ * Out of a submit call it carries `idempotencyKey`; resend under that key. A 429 to
+ * a first attempt means nothing was created when the call used a new idempotency key
+ * (resending a key you used before, its job may already exist). A 429 to a resend may
+ * follow an earlier attempt that did create the job — the client waits those out
+ * itself, and if it gives up, the message says so; resending without the key could
+ * then create and charge for a second job.
+ *
+ * Out of `submitAll` / `convertAll` such an error also carries `batchPaths`: the files
+ * of the batch whose job may exist. Look for that job with `listJobs()` before sending
+ * those files again; `batchPaths` is `undefined` on every other 429.
  */
 export class RateLimitedError extends Image2PPTError {
   readonly retryAfter?: number;
+  /** Out of `submitAll` / `convertAll`, after a resend: the batch's files. See above. */
+  batchPaths?: string[];
 
   constructor(message: string, init: ErrorInit & { retryAfter?: number } = {}) {
     super(message, init);

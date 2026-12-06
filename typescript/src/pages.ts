@@ -103,3 +103,46 @@ export function selectedPageCount(ranges: PageRanges): number {
   }
   return count;
 }
+
+/**
+ * Map a selection over the whole submission onto each file's own pages.
+ *
+ * Pages are numbered across the submission laid end to end — an image is one page,
+ * a PDF its page count — so file `i` owns the numbers just after the ones before it.
+ * Returns, for each file, its selected pages counted from 1 within that file, in
+ * order; an empty list means nothing in that file is selected.
+ *
+ * The ranges must already be checked against the total: only pages that exist are
+ * ever listed, so the work is bounded by the page counts, not by the ranges.
+ */
+export function pagesPerFile(ranges: PageRanges, pageCounts: number[]): number[][] {
+  const result: number[][] = [];
+  let offset = 0;
+  for (const count of pageCounts) {
+    const first = offset + 1;
+    const last = offset + count;
+    const selected = new Set<number>();
+    for (const [start, end] of ranges) {
+      for (let page = Math.max(start, first); page <= Math.min(end, last); page++) {
+        selected.add(page - offset);
+      }
+    }
+    result.push([...selected].sort((a, b) => a - b));
+    offset = last;
+  }
+  return result;
+}
+
+/** Spell sorted, distinct page numbers the short way: `[1, 2, 3, 7]` → `"1-3,7"`. */
+export function formatPages(numbers: number[]): string {
+  const parts: string[] = [];
+  for (let index = 0; index < numbers.length; index++) {
+    const start = numbers[index]!;
+    let end = start;
+    while (index + 1 < numbers.length && numbers[index + 1] === end + 1) {
+      end = numbers[++index]!;
+    }
+    parts.push(start === end ? String(start) : `${start}-${end}`);
+  }
+  return parts.join(",");
+}

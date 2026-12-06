@@ -14,6 +14,7 @@ import json
 
 import pytest
 import requests
+from conftest import as_sent
 from PIL import Image
 
 from image2ppt import (
@@ -68,6 +69,7 @@ class FakeSession:
         self.calls = []
 
     def post(self, url, **kwargs):
+        kwargs = as_sent(kwargs)
         self.calls.append(("POST", url, kwargs))
         return self._handler("POST", url, **kwargs)
 
@@ -167,17 +169,21 @@ def test_the_selected_count_merges_overlaps_without_expanding():
 
 
 def test_a_selection_bounds_the_selected_pages_not_the_files():
-    # 60 images would be refused whole; 10 of them selected is a 10-page job.
-    check_submission(total_bytes=1, image_pages=60, pages="1-10")
-    # A PDF may itself run past 50 pages; 21 selected is fine.
-    check_submission(total_bytes=1, image_pages=0, pdf_files=1, pages="40-60")
+    # 120 images would be refused whole; 10 of them selected is a 10-page job.
+    check_submission(total_bytes=1, image_pages=120, pages="1-10")
+    # A PDF may itself run past 100 pages; 21 selected is fine.
+    check_submission(total_bytes=1, image_pages=0, pdf_files=1, pages="140-160")
 
 
-def test_selecting_more_than_fifty_pages_is_refused_locally():
+def test_selecting_more_pages_than_the_limit_is_refused_locally():
     with pytest.raises(TooManySlidesError):
-        check_submission(total_bytes=1, image_pages=0, pdf_files=1, pages="1-51")
+        check_submission(
+            total_bytes=1, image_pages=0, pdf_files=1, pages=f"1-{MAX_PAGES_PER_JOB + 1}"
+        )
     with pytest.raises(TooManySlidesError):
-        check_page_selection("1-60")
+        check_page_selection("1-120")
+    # Exactly the limit selected is fine.
+    check_submission(total_bytes=1, image_pages=0, pdf_files=1, pages=f"1-{MAX_PAGES_PER_JOB}")
 
 
 def test_with_only_images_a_page_past_the_end_is_known_locally():
@@ -327,7 +333,8 @@ def test_submit_urls_posts_json_with_a_long_enough_timeout():
         "callbackUrl": "https://example.com/h",
     }
     assert kwargs["headers"] == {"Idempotency-Key": "k"}
-    assert kwargs["timeout"] == 180.0
+    # (connect, read): the read half covers the wait while the service downloads.
+    assert kwargs["timeout"] == (30, 900.0)
     assert "files" not in kwargs
 
 
@@ -336,12 +343,18 @@ def test_submit_urls_refuses_bad_input_locally():
     with pytest.raises(ValueError):
         client.submit_urls([])
     with pytest.raises(InvalidParameterError):
-        client.submit_urls(["https://example.com/x"] * 51)
+        client.submit_urls(["https://example.com/x"] * 101)
     with pytest.raises(TypeError):
         client.submit_urls("https://example.com/x")  # type: ignore[arg-type]
     with pytest.raises(TooManySlidesError):
-        client.submit_urls(["https://example.com/x"], pages="1-51")
+        client.submit_urls(["https://example.com/x"], pages="1-101")
     assert session.calls == []
+
+
+def test_submit_urls_takes_up_to_100_links():
+    client, session = client_and_session(created())
+    client.submit_urls([f"https://example.com/{i}" for i in range(100)])
+    assert len(session.calls[0][2]["json"]["urls"]) == 100
 
 
 def test_a_link_error_says_which_link():

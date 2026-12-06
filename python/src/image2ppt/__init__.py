@@ -16,7 +16,9 @@ from __future__ import annotations
 from ._limits import (
     BATCH_TARGET_BYTES,
     MAX_FILE_BYTES,
+    MAX_IMAGE_FILE_BYTES,
     MAX_PAGES_PER_JOB,
+    MAX_PDF_FILE_BYTES,
     MAX_UPLOAD_BYTES,
     UploadItem,
     check_file_size,
@@ -86,6 +88,8 @@ __all__ = [
     "verify_webhook",
     "DEFAULT_BASE_URL",
     "MAX_FILE_BYTES",
+    "MAX_IMAGE_FILE_BYTES",
+    "MAX_PDF_FILE_BYTES",
     "MAX_UPLOAD_BYTES",
     "BATCH_TARGET_BYTES",
     "MAX_PAGES_PER_JOB",

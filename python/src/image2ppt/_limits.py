@@ -1,6 +1,6 @@
 """Upload size limits and batch planning.
 
-The API caps the **file content of a single request** at 90MB. Going over that
+The API caps the **file content of a single request** at 200MB. Going over that
 is not a friendly failure: the check can only run after the whole body has been
 received, and the network layer in front of the API gives up on an oversized
 request before it ever gets there — so a client that sends too much sees the
@@ -12,8 +12,9 @@ The fix is to never send too much. These limits, the pre-flight checks, and
 connection, and split a large pile of files into submittable batches.
 
 There are three separate caps, and they fail in different ways: one file
-(``MAX_FILE_BYTES``), the file content of one request (``MAX_UPLOAD_BYTES``), and
-pages per job (``MAX_PAGES_PER_JOB``). ``BATCH_TARGET_BYTES`` is not a fourth cap —
+(``MAX_IMAGE_FILE_BYTES`` for an image, ``MAX_PDF_FILE_BYTES`` for a PDF), the
+file content of one request (``MAX_UPLOAD_BYTES``), and pages per job
+(``MAX_PAGES_PER_JOB``). ``BATCH_TARGET_BYTES`` is not a fourth cap —
 it is how much ``plan_batches`` puts in one batch, deliberately under the real one.
 """
 
@@ -25,16 +26,25 @@ from typing import Iterable, List, Optional
 from ._pages import normalize_pages, parse_pages, selected_page_count
 from .errors import InvalidFileError, PagesOutOfRangeError, TooManySlidesError
 
-#: Server cap on **one** file. A file over this is rejected with
-#: ``INVALID_FILE`` however it is submitted, so no amount of batching helps.
-#: Keep in sync with the documented API contract.
-MAX_FILE_BYTES = 35 * 1024 * 1024
+#: Server cap on **one image** file, measured as uploaded (after client-side
+#: compression). An image over this is rejected with ``INVALID_FILE`` however it is
+#: submitted, so no amount of batching helps. Keep in sync with the documented API
+#: contract.
+MAX_IMAGE_FILE_BYTES = 35 * 1024 * 1024
+
+#: Server cap on **one PDF**. As large as a whole request: a PDF may fill one on its
+#: own. Keep in sync with the documented API contract.
+MAX_PDF_FILE_BYTES = 200 * 1024 * 1024
+
+#: The per-file cap for images, kept under its old name. PDFs have their own, larger
+#: cap — ``MAX_PDF_FILE_BYTES``.
+MAX_FILE_BYTES = MAX_IMAGE_FILE_BYTES
 
 #: Server cap on the **file content** of one request — boundaries, per-part headers
 #: and filenames do not count towards it. Over this, the request is rejected
 #: (413 ``PAYLOAD_TOO_LARGE``) — or, further up, cut off outright before the server
 #: can answer at all. Keep in sync with the documented API contract.
-MAX_UPLOAD_BYTES = 90 * 1024 * 1024
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 #: Byte budget for one auto-planned batch. **A splitting budget, not a cap** — the cap
 #: is ``MAX_UPLOAD_BYTES``, and ``check_submission`` compares against that exactly.
@@ -46,11 +56,11 @@ MAX_UPLOAD_BYTES = 90 * 1024 * 1024
 #: ``MAX_UPLOAD_BYTES`` is file content only; the multipart framing around it does not
 #: count against the published limit, and a pre-flight that "leaves room" for framing
 #: just makes the documented maximum unreachable.
-BATCH_TARGET_BYTES = 80 * 1024 * 1024
+BATCH_TARGET_BYTES = 180 * 1024 * 1024
 
 #: Server cap on pages per job. An image is 1 page; a PDF counts as its own page
 #: count. Keep in sync with the documented API contract.
-MAX_PAGES_PER_JOB = 50
+MAX_PAGES_PER_JOB = 100
 
 
 @dataclass(frozen=True)
@@ -60,8 +70,8 @@ class UploadItem:
     ``size`` is the wire size, not necessarily the size on disk: images are
     compressed before upload, so it is the compressed length.
 
-    ``is_pdf`` marks a file whose page count is unknown to the client (the SDK
-    does not parse PDFs). Such a file is never mixed into a batch with others.
+    ``is_pdf`` marks a PDF: its per-file cap is ``MAX_PDF_FILE_BYTES``, and its page
+    count is unknown to the planner, so it is never mixed into a batch with others.
     """
 
     path: str
@@ -73,7 +83,7 @@ def format_bytes(size: int) -> str:
     """Format a byte count for human-readable error messages.
 
     Stays honest below a megabyte. Rounding everything to MB makes a submission one
-    byte over the cap read as "90.0MB, over the 90.0MB limit (0.0MB too much)" — a
+    byte over the cap read as "200.0MB, over the 200.0MB limit (0.0MB too much)" — a
     message that contradicts itself and looks like the check is broken.
     """
     if size < 1024:
@@ -83,27 +93,40 @@ def format_bytes(size: int) -> str:
     return f"{size / (1024 * 1024):.1f}MB"
 
 
-def check_file_size(path: str, size: int) -> None:
-    """Raise if one file is over the per-file cap, whatever else it travels with.
+def max_file_bytes(is_pdf: bool) -> int:
+    """The per-file cap for one file: ``MAX_PDF_FILE_BYTES`` or ``MAX_IMAGE_FILE_BYTES``."""
+    return MAX_PDF_FILE_BYTES if is_pdf else MAX_IMAGE_FILE_BYTES
+
+
+def check_file_size(path: str, size: int, is_pdf: Optional[bool] = None) -> None:
+    """Raise if one file is over its per-file cap, whatever else it travels with.
 
     Separate from ``check_submission`` because it is a property of the file, not
-    of the request: a 40MB PDF fits under the 90MB request cap and would sail
+    of the request: a 40MB image fits under the 200MB request cap and would sail
     through batch planning, then be rejected by the server every single time. Fail
     on it locally instead of building a batch that can never succeed.
 
     Args:
         path: The file, named in the error so the caller knows which one.
-        size: Its size as it will be uploaded.
+        size: Its size as it will be uploaded — for an image, after compression.
+        is_pdf: Which cap applies: ``MAX_PDF_FILE_BYTES`` for a PDF,
+            ``MAX_IMAGE_FILE_BYTES`` for an image. Left out, a path ending in
+            ``.pdf`` is taken as a PDF.
 
     Raises:
-        InvalidFileError: Over ``MAX_FILE_BYTES`` (``code="INVALID_FILE"``, the
-            same code the server would answer with).
+        InvalidFileError: Over the cap (``code="INVALID_FILE"``, the same code the
+            server would answer with).
     """
-    if size > MAX_FILE_BYTES:
+    if is_pdf is None:
+        is_pdf = path.lower().endswith(".pdf")
+    limit = max_file_bytes(is_pdf)
+    if size > limit:
+        kind = "PDF" if is_pdf else "image"
         raise InvalidFileError(
-            f"{path!r} is {format_bytes(size)}, over the "
-            f"{format_bytes(MAX_FILE_BYTES)} per-file limit; the server rejects it "
-            "however it is submitted, so splitting into batches will not help",
+            f"{path!r} is {format_bytes(size)}, over the {format_bytes(limit)} "
+            f"per-file limit for {'a PDF' if is_pdf else 'an image'}; the server "
+            f"rejects such a{'' if is_pdf else 'n'} {kind} however it is submitted, "
+            "so splitting into batches will not help",
             code="INVALID_FILE",
         )
 
@@ -117,10 +140,9 @@ def check_submission(
     """Raise if a submission cannot succeed, before any bytes go on the wire.
 
     **The page check is a lower bound, not the server's verdict.** An image is
-    exactly 1 page, but a PDF is however many pages it holds and the SDK does not
-    parse PDFs (zero extra dependencies), so each one can only be counted as *at
-    least* 1. That is enough to catch the combinations that are certain to fail —
-    50 images plus any PDF is at least 51 pages, so it never had a chance — but a
+    exactly 1 page, but a PDF is however many pages it holds and the client does
+    not read PDFs to count them, so each one can only be counted as *at least* 1. That is enough to catch the combinations that are certain to fail —
+    100 images plus any PDF is at least 101 pages, so it never had a chance — but a
     submission that passes here can still come back ``TOO_MANY_SLIDES`` from the
     server, because a 30-page PDF counted as 1 here and as 30 there. Passing this
     check means "not obviously doomed", not "will be accepted".
@@ -131,8 +153,8 @@ def check_submission(
         pdf_files: Number of PDFs (or other files whose page count is unknown to
             the client). Each counts as at least 1 page.
         pages: The ``pages`` selection, if any. **With a selection, the page limit
-            applies to the pages selected, not to the files** — 60 images with
-            ``pages="1-10"`` is a 10-page job, and a PDF may itself run past 50
+            applies to the pages selected, not to the files** — 120 images with
+            ``pages="1-10"`` is a 10-page job, and a PDF may itself run past 100
             pages. See ``check_page_selection``.
 
     Raises:
@@ -141,6 +163,14 @@ def check_submission(
         InvalidFileError: File content over the per-request cap
             (``code="PAYLOAD_TOO_LARGE"``).
     """
+    check_submission_pages(image_pages, pdf_files, pages)
+    check_upload_bytes(total_bytes)
+
+
+def check_submission_pages(
+    image_pages: int, pdf_files: int = 0, pages: Optional[str] = None
+) -> None:
+    """The page half of ``check_submission``: everything but the byte total."""
     min_pages = image_pages + pdf_files
     if normalize_pages(pages) is not None:
         # Without PDFs every page is an image and the total is exact; with any, it
@@ -161,7 +191,6 @@ def check_submission(
             "automatically",
             code="TOO_MANY_SLIDES",
         )
-    _check_bytes(total_bytes)
 
 
 def check_page_selection(pages: Optional[str], total_pages: Optional[int] = None) -> None:
@@ -197,7 +226,8 @@ def check_page_selection(pages: Optional[str], total_pages: Optional[int] = None
         )
 
 
-def _check_bytes(total_bytes: int) -> None:
+def check_upload_bytes(total_bytes: int) -> None:
+    """The byte half of ``check_submission``: file content against ``MAX_UPLOAD_BYTES``."""
     if total_bytes > MAX_UPLOAD_BYTES:
         raise InvalidFileError(
             f"these files add up to {format_bytes(total_bytes)}, over the "
@@ -220,15 +250,16 @@ def plan_batches(items: Iterable[UploadItem]) -> List[List[UploadItem]]:
         not a lower bound like ``check_submission``'s: a PDF always flushes the
         current batch and takes one of its own, so a batch being filled here only
         ever holds images, and an image is always exactly 1 page;
-      - **every PDF gets a batch to itself.** The SDK does not parse PDFs (zero
-        extra dependencies), so the client cannot know how many pages one holds.
+      - **every PDF gets a batch to itself.** The client does not read PDFs to
+        count their pages, so it cannot know how many pages one holds.
         Mixed into a batch, an unknown page count could push the job over the
         page limit with no way to predict it. Alone, the job is exactly that
         one PDF and the server's own count decides;
       - input order is preserved, so the same files always plan the same way.
 
     Raises:
-        InvalidFileError: A single file is over ``MAX_FILE_BYTES``. No batching can
+        InvalidFileError: A single file is over its per-file cap
+            (``MAX_IMAGE_FILE_BYTES`` / ``MAX_PDF_FILE_BYTES``). No batching can
             help — the server rejects that file however it is submitted.
     """
     batches: List[List[UploadItem]] = []
@@ -243,9 +274,9 @@ def plan_batches(items: Iterable[UploadItem]) -> List[List[UploadItem]]:
             current_bytes = 0
 
     for item in items:
-        # Stricter than the request cap and checked first: a file over the per-file
-        # limit is unsubmittable, not merely unbatchable.
-        check_file_size(item.path, item.size)
+        # Checked first: a file over its per-file limit is unsubmittable, not
+        # merely unbatchable.
+        check_file_size(item.path, item.size, item.is_pdf)
         if item.is_pdf:
             flush()
             batches.append([item])

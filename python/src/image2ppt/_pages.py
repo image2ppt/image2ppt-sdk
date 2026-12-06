@@ -107,3 +107,41 @@ def selected_page_count(ranges: PageRanges) -> int:
         count += end - max(start, covered_to + 1) + 1
         covered_to = end
     return count
+
+
+def pages_per_file(ranges: PageRanges, page_counts: List[int]) -> List[List[int]]:
+    """Map a selection over the whole submission onto each file's own pages.
+
+    Pages are numbered across the submission laid end to end — an image is one
+    page, a PDF its page count — so file ``i`` owns the numbers just after the ones
+    before it. Returns, for each file, its selected pages counted from 1 within that
+    file, in order; an empty list means nothing in that file is selected.
+
+    The ranges must already be checked against the total: only pages that exist are
+    ever listed, so the work is bounded by the page counts, not by the ranges.
+    """
+    result: List[List[int]] = []
+    offset = 0
+    for count in page_counts:
+        first, last = offset + 1, offset + count
+        selected = set()
+        for start, end in ranges:
+            lo, hi = max(start, first), min(end, last)
+            selected.update(range(lo - offset, hi - offset + 1))
+        result.append(sorted(selected))
+        offset = last
+    return result
+
+
+def format_pages(numbers: List[int]) -> str:
+    """Spell sorted, distinct page numbers the short way: ``[1, 2, 3, 7]`` -> ``"1-3,7"``."""
+    parts: List[str] = []
+    index = 0
+    while index < len(numbers):
+        start = end = numbers[index]
+        while index + 1 < len(numbers) and numbers[index + 1] == end + 1:
+            index += 1
+            end = numbers[index]
+        parts.append(str(start) if start == end else f"{start}-{end}")
+        index += 1
+    return ",".join(parts)

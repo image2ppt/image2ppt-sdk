@@ -14,10 +14,12 @@ import re
 
 import pytest
 import requests
+from conftest import as_sent
 from PIL import Image, JpegImagePlugin
 
 from image2ppt import (
-    MAX_FILE_BYTES,
+    MAX_IMAGE_FILE_BYTES,
+    MAX_PDF_FILE_BYTES,
     APIConnectionError,
     APITimeoutError,
     MAX_UPLOAD_BYTES,
@@ -91,6 +93,7 @@ class FakeSession:
         self.calls = []
 
     def post(self, url, **kwargs):
+        kwargs = as_sent(kwargs)
         self.calls.append(("POST", url, kwargs))
         return self._handler("POST", url, **kwargs)
 
@@ -663,10 +666,12 @@ def sparse_file(tmp_path, name, size):
     """A file of exactly ``size`` bytes, allocated sparsely (instant, no real I/O).
 
     Used with a .pdf name so the client measures it with os.path.getsize and never
-    reads or compresses it.
+    reads or compresses it. It starts with ``%PDF-``, as a PDF over the image cap
+    must, and the rest is zeros.
     """
     path = tmp_path / name
     with open(path, "wb") as fh:
+        fh.write(b"%PDF-1.7\n")
         fh.truncate(size)
     return str(path)
 
@@ -675,9 +680,10 @@ def exploding_handler(*_args, **_kwargs):
     raise AssertionError("no HTTP request should have been made")
 
 
-def test_submit_refuses_oversized_batch_without_sending_anything(tmp_path):
+def test_submit_refuses_oversized_batch_without_sending_anything(tmp_path, no_renderer):
     """Individually-legal files that add up past the request cap: rejected
-    before a connection is opened. (Thirds: half the cap is over the per-file cap.)"""
+    before a connection is opened — and, with PDFs among them, the error says the
+    optional renderer would have helped."""
     third = MAX_UPLOAD_BYTES // 3
     files = [
         sparse_file(tmp_path, "a.pdf", third),
@@ -690,7 +696,24 @@ def test_submit_refuses_oversized_batch_without_sending_anything(tmp_path):
         client.submit(files)
 
     assert exc.value.code == "PAYLOAD_TOO_LARGE"
+    assert "image2ppt[pdf]" in exc.value.message
     assert len(session.calls) == 0  # nothing went on the wire
+
+
+def test_submit_takes_exactly_the_request_cap(tmp_path, no_renderer):
+    """The published 200MB is usable: files adding up to exactly it go out."""
+    half = MAX_UPLOAD_BYTES // 2
+    files = [
+        sparse_file(tmp_path, "a.pdf", half),
+        sparse_file(tmp_path, "b.pdf", MAX_UPLOAD_BYTES - half),
+    ]
+    client, session = client_and_session(
+        lambda *a, **k: FakeResponse(201, {"jobId": "j", "status": "pending"})
+    )
+
+    client.submit(files)
+
+    assert posted_filenames(session) == [["a.pdf", "b.pdf"]]
 
 
 def test_submit_refuses_too_many_pages_without_sending_anything(tmp_path):
@@ -882,7 +905,8 @@ def test_submit_waits_out_an_earlier_attempt_still_in_progress(tmp_path, no_slee
     client, session = client_and_session(lambda *a, **k: next(responses))
 
     assert client.submit([str(img)]).job_id == "j"
-    assert no_sleep == [2.0, 3.0]  # Retry-After, then half as long again
+    # Every attempt sends the files again, so waits are long: at least 100s each.
+    assert no_sleep == [100.0, 100.0]
     assert len(set(sent_keys(session))) == 1
 
 
@@ -900,9 +924,150 @@ def test_submit_stops_waiting_on_in_progress_after_ten_attempts(tmp_path, no_sle
         client.submit([str(img)])
 
     assert len(session.calls) == 10
+    # Nine waits between ten attempts, spanning the whole 900 seconds.
+    assert no_sleep == [100.0] * 9
     assert exc.value.retry_after == 1.0
     assert exc.value.is_transient
     assert exc.value.idempotency_key == sent_keys(session)[0]
+
+
+def test_in_progress_honours_a_longer_retry_after_within_900_seconds(tmp_path, no_sleep):
+    img = tmp_path / "a.png"
+    img.write_bytes(png_bytes())
+    in_progress = FakeResponse(
+        409,
+        {"error": {"code": "IDEMPOTENCY_KEY_IN_PROGRESS", "message": "busy"}},
+        headers={"Retry-After": "250"},
+    )
+    client, session = client_and_session(lambda *a, **k: in_progress)
+
+    with pytest.raises(IdempotencyKeyInProgressError):
+        client.submit([str(img)])
+
+    assert no_sleep == [250.0, 250.0, 250.0]  # a fourth would pass 900 seconds
+    assert len(session.calls) == 4
+
+
+def _rate_limited(retry_after="5"):
+    return FakeResponse(
+        429,
+        {"error": {"code": "RATE_LIMITED", "message": "rate limited"}},
+        headers={"Retry-After": retry_after},
+    )
+
+
+def test_a_429_to_the_first_attempt_is_raised_at_once(tmp_path, no_sleep):
+    img = tmp_path / "a.png"
+    img.write_bytes(png_bytes())
+    client, session = client_and_session(lambda *a, **k: _rate_limited())
+
+    with pytest.raises(RateLimitedError) as exc:
+        client.submit([str(img)], idempotency_key="order-42")
+
+    assert len(session.calls) == 1 and no_sleep == []
+    assert exc.value.idempotency_key == "order-42"
+    assert "earlier attempt" not in str(exc.value)
+
+
+def test_a_429_to_a_resend_is_waited_out_under_the_same_key(tmp_path, no_sleep):
+    img = tmp_path / "a.png"
+    img.write_bytes(png_bytes())
+    state = {"n": 0}
+
+    def handler(*_a, **_k):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise requests.exceptions.ConnectionError("reset")
+        if state["n"] == 2:
+            return _rate_limited()
+        return FakeResponse(
+            201, {"jobId": "j", "status": "pending"}, headers={"Idempotent-Replayed": "true"}
+        )
+
+    client, session = client_and_session(handler)
+    job = client.submit([str(img)])
+
+    assert job.job_id == "j" and job.replayed is True
+    assert no_sleep == [1.0, 100.0]
+    keys = sent_keys(session)
+    assert len(keys) == 3 and len(set(keys)) == 1
+
+
+def test_a_429_to_a_resend_that_never_clears_says_a_job_may_exist(tmp_path, no_sleep):
+    img = tmp_path / "a.png"
+    img.write_bytes(png_bytes())
+    state = {"n": 0}
+
+    def handler(*_a, **_k):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise requests.exceptions.ConnectionError("reset")
+        return _rate_limited()
+
+    client, session = client_and_session(handler)
+    with pytest.raises(RateLimitedError) as exc:
+        client.submit([str(img)], idempotency_key="order-42")
+
+    assert exc.value.idempotency_key == "order-42"
+    assert "earlier attempt of this call may already have created the job" in str(exc.value)
+    assert "earlier attempt" in exc.value.message
+    # One lost attempt, then ten 429s: the in-progress bounds, not more uploads.
+    assert len(session.calls) == 11
+    assert no_sleep == [1.0] + [100.0] * 9
+    assert set(sent_keys(session)) == {"order-42"}
+
+
+def test_a_429_to_a_resent_url_submission_is_waited_out(no_sleep):
+    state = {"n": 0}
+
+    def handler(*_a, **_k):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise requests.exceptions.ReadTimeout("no answer")
+        if state["n"] in (2, 3):
+            return _rate_limited()
+        return FakeResponse(201, {"jobId": "j", "status": "pending"})
+
+    client, session = client_and_session(handler)
+    job = client.submit_urls(["https://example.com/a.png"], idempotency_key="order-7")
+
+    assert job.job_id == "j"
+    assert no_sleep == [1.0, 100.0, 100.0]
+    assert sent_keys(session) == ["order-7"] * 4
+
+
+def test_submit_all_does_not_retry_a_429_that_followed_a_resend(tmp_path, no_sleep):
+    img = tmp_path / "a.png"
+    img.write_bytes(png_bytes())
+    state = {"n": 0}
+
+    def handler(*_a, **_k):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise requests.exceptions.ConnectionError("reset")
+        return _rate_limited("1")
+
+    client, session = client_and_session(handler)
+    with pytest.raises(RateLimitedError) as exc:
+        client.submit_all([str(img)])
+
+    # The caller cannot rebuild the batch's request, so the advice is to look first.
+    assert "may already have created its job — find it with list_jobs()" in str(exc.value)
+    assert "resend with the same idempotency_key" not in str(exc.value)
+    assert exc.value.batch_paths == [str(img)]
+    assert len(session.calls) == 11  # not another round of batch-level retries
+    assert exc.value.idempotency_key == sent_keys(session)[0]
+
+
+def test_an_ordinary_429_has_no_batch_paths(tmp_path, no_sleep):
+    img = tmp_path / "a.png"
+    img.write_bytes(png_bytes())
+    client, _ = client_and_session(lambda *a, **k: _rate_limited())
+
+    with pytest.raises(RateLimitedError) as exc:
+        client.submit([str(img)])
+
+    assert exc.value.batch_paths is None
 
 
 def test_a_mismatch_after_a_lost_attempt_says_a_job_was_made(tmp_path, no_sleep):
@@ -1082,9 +1247,10 @@ def test_convert_all_hands_back_jobs_when_a_later_one_fails(tmp_path):
 # --------------------------------------------------------------------------- #
 # per-file limit and destination checks — both must fail before spending money
 # --------------------------------------------------------------------------- #
-def test_submit_refuses_a_single_file_over_the_per_file_limit(tmp_path):
-    """It fits the 90MB request cap, but the server rejects it every time."""
-    big = sparse_file(tmp_path, "big.pdf", MAX_FILE_BYTES + 1)
+def test_submit_refuses_a_pdf_over_the_per_file_limit(tmp_path, no_renderer):
+    """Without the optional renderer, a PDF over its cap is refused locally, and the
+    error says what would have helped."""
+    big = sparse_file(tmp_path, "big.pdf", MAX_PDF_FILE_BYTES + 1)
     client, session = client_and_session(exploding_handler)
 
     with pytest.raises(InvalidFileError) as exc:
@@ -1092,18 +1258,63 @@ def test_submit_refuses_a_single_file_over_the_per_file_limit(tmp_path):
 
     assert exc.value.code == "INVALID_FILE"
     assert "big.pdf" in exc.value.message
+    assert "image2ppt[pdf]" in exc.value.message
     assert len(session.calls) == 0
 
 
-def test_submit_all_refuses_it_too_instead_of_planning_a_doomed_batch(tmp_path):
-    big = sparse_file(tmp_path, "big.pdf", MAX_FILE_BYTES + 1)
+def test_a_pdf_over_the_image_cap_is_fine(tmp_path, no_renderer):
+    """PDFs have their own cap: a 40MB PDF is over the 35MB image cap and well
+    under the PDF one, so it goes out as it is."""
+    doc = sparse_file(tmp_path, "doc.pdf", 40 * 1024 * 1024)
+    client, session = client_and_session(
+        lambda *a, **k: FakeResponse(201, {"jobId": "j", "status": "pending"})
+    )
+
+    client.submit([doc])
+
+    assert posted_filenames(session) == [["doc.pdf"]]
+
+
+def test_a_pdf_exactly_on_its_cap_is_fine(tmp_path, no_renderer):
+    doc = sparse_file(tmp_path, "doc.pdf", MAX_PDF_FILE_BYTES)
+    client, session = client_and_session(
+        lambda *a, **k: FakeResponse(201, {"jobId": "j", "status": "pending"})
+    )
+
+    client.submit([doc])
+
+    assert len(session.calls) == 1
+
+
+def test_submit_refuses_an_image_still_over_its_cap_after_compression(tmp_path, monkeypatch):
+    """The image cap is measured after compression. Compression keeps real images
+    far below it, so the oversized result is simulated."""
+    img = tmp_path / "huge.png"
+    img.write_bytes(png_bytes())
+    monkeypatch.setattr(
+        "image2ppt.client.compress_image_for_upload",
+        lambda raw, mime: (b"x" * (MAX_IMAGE_FILE_BYTES + 1), "image/jpeg"),
+    )
+    client, session = client_and_session(exploding_handler)
+
+    with pytest.raises(InvalidFileError) as exc:
+        client.submit([str(img)])
+
+    assert exc.value.code == "INVALID_FILE"
+    assert "image2ppt[pdf]" not in exc.value.message  # rendering cannot help an image
+    assert len(session.calls) == 0
+
+
+def test_submit_all_refuses_it_too_instead_of_planning_a_doomed_batch(tmp_path, no_renderer):
+    big = sparse_file(tmp_path, "big.pdf", MAX_PDF_FILE_BYTES + 1)
     img = tmp_path / "a.png"
     img.write_bytes(png_bytes())
     client, session = client_and_session(exploding_handler)
 
-    with pytest.raises(InvalidFileError):
+    with pytest.raises(InvalidFileError) as exc:
         client.submit_all([str(img), big])
 
+    assert "image2ppt[pdf]" in exc.value.message
     assert len(session.calls) == 0  # the good file isn't submitted either
 
 
@@ -1123,8 +1334,8 @@ def test_convert_all_checks_the_destination_before_submitting_anything(tmp_path)
 # --------------------------------------------------------------------------- #
 # PDF pages, and a destination that only *looks* usable
 # --------------------------------------------------------------------------- #
-def test_submit_counts_a_pdf_as_a_page_so_50_images_plus_one_is_refused(tmp_path):
-    """50 images is exactly the limit; any PDF alongside makes it at least 51, so
+def test_submit_counts_a_pdf_as_a_page_so_a_full_job_plus_one_is_refused(tmp_path):
+    """100 images is exactly the limit; any PDF alongside makes it at least 101, so
     the server would reject it every time. Refuse locally, send nothing."""
     paths = make_images(tmp_path, MAX_PAGES_PER_JOB)
     doc = tmp_path / "doc.pdf"
@@ -1135,12 +1346,12 @@ def test_submit_counts_a_pdf_as_a_page_so_50_images_plus_one_is_refused(tmp_path
     with pytest.raises(TooManySlidesError) as exc:
         client.submit(paths)
 
-    assert "at least 51" in exc.value.message
+    assert f"at least {MAX_PAGES_PER_JOB + 1}" in exc.value.message
     assert len(session.calls) == 0
 
 
-def test_submit_still_accepts_49_images_plus_one_pdf(tmp_path):
-    """The guard must not over-reach: 49 + 1 is exactly 50 at the lower bound."""
+def test_submit_still_accepts_a_full_job_less_one_image_plus_one_pdf(tmp_path):
+    """The guard must not over-reach: 99 + 1 is exactly 100 at the lower bound."""
     paths = make_images(tmp_path, MAX_PAGES_PER_JOB - 1)
     doc = tmp_path / "doc.pdf"
     doc.write_bytes(b"%PDF-1.4 tiny")
@@ -2608,3 +2819,46 @@ def test_on_progress_sees_the_estimate():
         on_progress=lambda j, _: seen.append((j.queue_ahead, j.estimated_remaining_seconds)),
     )
     assert seen == [(3, None), (None, 200), (None, None)]
+
+
+# --------------------------------------------------------------------------- #
+# Only a PDF may be over the image cap, and a PDF is told by its first bytes.
+# --------------------------------------------------------------------------- #
+def _large_file(path, head, size=36 * 1024 * 1024):
+    with open(path, "wb") as fh:
+        fh.write(head)
+        fh.truncate(size)  # sparse: no 36MB actually written
+    return str(path)
+
+
+def test_a_large_file_named_pdf_that_is_not_one_is_refused_locally(tmp_path, no_sleep):
+    fake = _large_file(tmp_path / "scan.pdf", b"\x89PNG\r\n\x1a\n")
+    client, session = client_and_session(lambda *a, **k: pytest.fail("nothing may be sent"))
+
+    for call in (client.submit, client.submit_all):
+        with pytest.raises(InvalidFileError) as exc:
+            call([fake])
+        assert exc.value.code == "INVALID_FILE"
+        assert "%PDF-" in str(exc.value)
+    assert session.calls == []
+
+
+def test_a_large_real_pdf_is_sent(tmp_path, no_sleep):
+    real = _large_file(tmp_path / "scan.pdf", b"%PDF-1.7\n")
+    client, session = client_and_session(
+        lambda *a, **k: FakeResponse(201, {"jobId": "j", "status": "pending"})
+    )
+
+    assert client.submit([real]).job_id == "j"
+    assert len(session.calls) == 1
+
+
+def test_a_small_file_named_pdf_is_not_sniffed(tmp_path, no_sleep):
+    # Under the image cap the file may be anything the service accepts; it judges.
+    small = tmp_path / "a.pdf"
+    small.write_bytes(b"not a pdf at all")
+    client, session = client_and_session(
+        lambda *a, **k: FakeResponse(201, {"jobId": "j", "status": "pending"})
+    )
+
+    assert client.submit([str(small)]).job_id == "j"

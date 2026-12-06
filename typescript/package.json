@@ -1,6 +1,6 @@
 {
   "name": "image2ppt",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Official Node.js/TypeScript client for the image2ppt API — convert images and PDFs into editable PowerPoint (.pptx).",
   "keywords": [
     "image2ppt",
@@ -51,7 +51,16 @@
   "dependencies": {
     "sharp": "^0.34.3"
   },
+  "peerDependencies": {
+    "@hyzyla/pdfium": "^2.1.13"
+  },
+  "peerDependenciesMeta": {
+    "@hyzyla/pdfium": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@hyzyla/pdfium": "^2.1.13",
     "@types/node": "^20.11.0",
     "typescript": "^5.4.0",
     "vitest": "^1.6.0"

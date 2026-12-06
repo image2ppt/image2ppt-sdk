@@ -5,26 +5,37 @@ from __future__ import annotations
 import logging
 import os
 import re
+import socket
 import tempfile
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import quote
 
 import requests
+import urllib3
 from PIL import Image, UnidentifiedImageError
 
 from ._compress import IMAGE_MIMES, compress_image_for_upload
+from ._multipart import MultipartBody
 from ._limits import (
+    MAX_IMAGE_FILE_BYTES,
+    MAX_PAGES_PER_JOB,
+    MAX_UPLOAD_BYTES,
     UploadItem,
     check_file_size,
     check_page_selection,
     check_submission,
+    check_submission_pages,
+    check_upload_bytes,
+    format_bytes,
+    max_file_bytes,
     plan_batches,
 )
-from ._pages import is_blank, normalize_pages, parse_pages
+from ._pages import format_pages, is_blank, normalize_pages, pages_per_file, parse_pages
+from ._pdf_render import RENDERER_HINT, RenderablePdf, load_renderer
 from .errors import (
     APIConnectionError,
     APITimeoutError,
@@ -40,6 +51,7 @@ from .errors import (
     MalformedResponseError,
     RateLimitedError,
     ServerError,
+    TooManySlidesError,
     exception_for,
 )
 from .models import CancellationResult, Job, JobList, _is_whole_number
@@ -111,25 +123,42 @@ _MAX_BATCH_ATTEMPTS = 10
 #: Resending is safe only because every attempt carries the same ``Idempotency-Key``:
 #: if an earlier attempt did create the job, the service answers with that job
 #: instead of creating a second one. The count stays small because each attempt can
-#: re-upload up to 90MB.
+#: re-upload up to 200MB.
 _SUBMIT_RETRY_DELAYS = (1.0, 2.0)
 
-#: Bounds on waiting out ``IDEMPOTENCY_KEY_IN_PROGRESS`` — an earlier attempt with
-#: the same key that the service is still working on (typically one this client gave
-#: up on after its per-request timeout). Bounded by attempts as well as time for the
-#: reason ``_MAX_BATCH_ATTEMPTS`` gives: every attempt re-sends the whole body. The
-#: wait starts at ``Retry-After`` and grows by half each time, up to the cap.
+#: Bounds on waiting out an earlier attempt with the same key that the service may
+#: still be working on (typically one this client gave up on after its per-request
+#: timeout): ``IDEMPOTENCY_KEY_IN_PROGRESS``, and a 429 to a resend — see
+#: ``_submit_with_key``. Bounded by attempts as well as time for the reason
+#: ``_MAX_BATCH_ATTEMPTS`` gives: every attempt re-sends the whole body. So the
+#: waits are few and long rather than many and short: each one is at least
+#: ``_IN_PROGRESS_MIN_WAIT`` (longer when ``Retry-After`` asks for it), which lets the
+#: 9 waits between 10 attempts span the whole ``_IN_PROGRESS_MAX_WAIT``. The up to 2
+#: resends after a dropped connection, a timeout or a 5xx (``_SUBMIT_RETRY_DELAYS``)
+#: are counted separately, so one call sends its request at most 12 times.
+#:
+#: This waiting is not taken from ``rate_limit_max_wait``: it is what keeps a resend
+#: from turning into a second job, so it is not cut short by a budget meant for
+#: ordinary rate limits.
 _IN_PROGRESS_MAX_ATTEMPTS = 10
-_IN_PROGRESS_MAX_WAIT = 180.0
-_IN_PROGRESS_WAIT_CAP = 30.0
+_IN_PROGRESS_MAX_WAIT = 900.0
+_IN_PROGRESS_MIN_WAIT = _IN_PROGRESS_MAX_WAIT / (_IN_PROGRESS_MAX_ATTEMPTS - 1)
 
-#: Floor for the per-request timeout of a submission by URL. The service may spend
-#: up to 120 seconds downloading before it even starts creating the job, so the
-#: client's usual 60 would give up on requests that are going fine.
-_URL_SUBMIT_MIN_TIMEOUT = 180.0
+#: Floor for how long a submission waits for its answer once the whole request has
+#: been sent. Nothing moves on the connection while the service works, and it may
+#: work for minutes before it answers: a submission by URL downloads every link first,
+#: and the answer to a large upload can take minutes too. The client's usual 60 would
+#: give up on requests that are going fine.
+#:
+#: It is the *read* half of the ``(connect, read)`` timeout ``requests`` takes, and
+#: that split is what keeps it to the wait for the answer: while the body is being
+#: sent, each write is bounded by the connect half — the client's own ``timeout`` — so
+#: a stalled upload is still noticed quickly, and a slow but moving one (200MB at a
+#: few hundred KB/s takes tens of minutes) is never cut off for taking long.
+_SUBMIT_ANSWER_MIN_TIMEOUT = 900.0
 
 #: Most links one submission by URL may carry.
-_MAX_URLS = 50
+_MAX_URLS = 100
 
 #: What ``Idempotency-Key`` may contain: 1–255 printable ASCII characters.
 _IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,255}")
@@ -237,7 +266,33 @@ def _transport_errors(what: str) -> Iterator[None]:
     except requests.exceptions.Timeout as exc:
         raise APITimeoutError(f"{what} timed out: {exc}") from exc
     except requests.exceptions.RequestException as exc:
+        if _caused_by_timeout(exc):
+            raise APITimeoutError(f"{what} timed out: {exc}") from exc
         raise APIConnectionError(f"{what} did not complete: {exc}") from exc
+
+
+def _caused_by_timeout(exc: BaseException) -> bool:
+    """Whether a timeout is somewhere behind ``exc``.
+
+    A write that times out — an upload nothing is taking any more — does not come
+    out as ``requests``' ``Timeout``: the HTTP library reports it as the connection
+    being aborted, with the socket timeout tucked inside. It is still a timeout, and
+    the caller is told so, as the Node SDK tells them.
+    """
+    seen = set()
+    pending: List[BaseException] = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (socket.timeout, TimeoutError, urllib3.exceptions.TimeoutError)):
+            return True
+        pending.extend(arg for arg in current.args if isinstance(arg, BaseException))
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return False
 
 
 def _response_header(headers: Any, name: str) -> Optional[str]:
@@ -286,6 +341,27 @@ def _string_list(value: Any, name: str, *, paths: bool = False) -> List[str]:
             raise TypeError(f"{name} must hold strings, not {type(item).__name__}")
         items.append(item)
     return items
+
+
+def _check_pdf_header(path: str, size: int) -> None:
+    """Refuse a file named as a PDF that is over the image cap but is not a PDF.
+
+    Only a PDF may be larger than ``MAX_IMAGE_FILE_BYTES``, and the service tells a
+    PDF by its first bytes, not by its name: a file over that size that does not
+    start with ``%PDF-`` is rejected however it is submitted. Checked here, before
+    any of it is uploaded — or, in ``submit_all``, before earlier batches become
+    jobs.
+    """
+    with open(path, "rb") as fh:
+        head = fh.read(5)
+    if head != b"%PDF-":
+        raise InvalidFileError(
+            f"{path!r} is {format_bytes(size)} and named as a PDF, but it does not "
+            "start with '%PDF-', so it is not one; only a PDF may be over the "
+            f"{format_bytes(MAX_IMAGE_FILE_BYTES)} per-file limit, and the server "
+            "rejects this file however it is submitted. Nothing was uploaded",
+            code="INVALID_FILE",
+        )
 
 
 def _rate_limit_delay(exc: RateLimitedError) -> float:
@@ -345,6 +421,9 @@ class _PreparedFile:
     ``payload`` holds the bytes for an image (already compressed). For a PDF it is
     ``None`` and the file is read from ``path`` when the request is built — ``size``
     is then its size on disk.
+
+    ``pdf_page`` is set on an image rendered from a PDF too large to send: the page
+    (counted from 1) of the PDF at ``path`` that it shows.
     """
 
     filename: str
@@ -353,6 +432,38 @@ class _PreparedFile:
     path: str
     size: int
     is_image: bool
+    pdf_page: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class _BatchItem(UploadItem):
+    """An ``UploadItem`` that remembers which rendered PDF page it is, if any, so a
+    batch can be prepared again from it."""
+
+    pdf_page: Optional[int] = None
+
+
+@dataclass
+class _Slot:
+    """One file of a submission while PDFs are being rendered; see
+    ``Image2PPTClient._render_until_it_fits``."""
+
+    files: List[_PreparedFile]
+    pages: int
+    selected: List[int]
+    index: int
+
+
+def _fits(prepared: Sequence[_PreparedFile]) -> bool:
+    """Whether every file is within its per-file cap and the total within the request cap."""
+    return all(
+        item.size <= max_file_bytes(not item.is_image) for item in prepared
+    ) and sum(item.size for item in prepared) <= MAX_UPLOAD_BYTES
+
+
+def _with_renderer_hint(exc: InvalidFileError) -> InvalidFileError:
+    """The same size error, plus how the optional renderer would have avoided it."""
+    return InvalidFileError(f"{exc.message}. {RENDERER_HINT}", code=exc.code)
 
 
 class Image2PPTClient:
@@ -441,10 +552,18 @@ class Image2PPTClient:
         """Submit a batch of files and create a conversion job.
 
         Checked locally before anything is uploaded: the files must add up to at
-        most 90MB and at most 50 pages (the pages *selected*, when ``pages`` is
+        most 200MB and at most 100 pages (the pages *selected*, when ``pages`` is
         given), and ``pages`` must be spelled correctly. Over a limit this raises
         without opening a connection — going over the size cap on the wire does not
         come back as a clean error, it comes back as a dead connection.
+
+        **A PDF too large to send** — over its 200MB cap, or pushing the request
+        past 200MB — is rendered into page images on the client, if the optional
+        renderer is installed (``pip install "image2ppt[pdf]"``), and the images are
+        sent instead. Only as many PDFs as it takes, largest first; a PDF that fits
+        is always sent as it is. With ``pages``, only the selected pages are
+        rendered, and the selection is applied here rather than sent as given.
+        Without the renderer, such a submission is refused locally, as before.
 
         **Every submission carries an ``Idempotency-Key``**, and that is what makes
         a failed one safe to resend: if an earlier attempt did create the job, the
@@ -453,19 +572,27 @@ class Image2PPTClient:
         the same key, when the outcome is unknown — a dropped connection, a
         per-request timeout, or a 5xx (up to 2 more attempts, 1s and 2s apart) —
         and waits out ``IDEMPOTENCY_KEY_IN_PROGRESS``, an earlier attempt the service
-        is still working on (up to 10 attempts / 3 minutes). A 429 is not retried
-        here; ``submit_all`` waits those out.
+        is still working on (up to 10 such answers / 900 seconds, at least 100
+        seconds apart, since every attempt sends the files again; the 2 resends
+        above are counted separately, so the request goes out at most 12 times).
+        A 429 to the first attempt is not retried here — with a new key nothing was
+        created, and ``submit_all`` waits those out. A 429 to a resend is waited out
+        the same way as ``IDEMPOTENCY_KEY_IN_PROGRESS``, because an earlier attempt
+        may already have created the job; if that runs out, the
+        ``RateLimitedError`` says so. Neither wait is taken from
+        ``rate_limit_max_wait``: it guards against a second job, not against rate
+        limits.
 
         If it still fails, the key is on the exception as ``exc.idempotency_key``.
         Calling ``submit`` again with that key and the same files and options is
         safe for 24 hours; calling it without the key may create a second job.
 
         Args:
-            paths: Local file paths (one or more). Supports png/jpeg/webp/gif/pdf,
-                each file <= 35MB, and <= 90MB of file content per request. An
-                image is 1 page, a PDF is its page count; the total must be
-                <= 50 pages. For more files than one request can hold, use
-                ``submit_all`` / ``convert_all``.
+            paths: Local file paths (one or more). Supports png/jpeg/webp/gif/pdf:
+                each image <= 35MB (after compression), each PDF <= 200MB, and
+                <= 200MB of file content per request. An image is 1 page, a PDF is
+                its page count; the total must be <= 100 pages. For more files than
+                one request can hold, use ``submit_all`` / ``convert_all``.
             locale: ``zh-CN`` (default) or ``en``.
             aspect_ratio: ``auto`` (default) uses the first image's exact ratio,
                 e.g. a 21:9 image gives a 21:9 slide. Common fixed canvases:
@@ -476,7 +603,7 @@ class Image2PPTClient:
             pages: Convert only these pages, e.g. ``"1-3, 7"``. Page numbers run
                 across the whole submission in order — an image is one page, a PDF
                 its page count — so with a single PDF they are the PDF's own. Only
-                the selected pages are charged and count towards the 50-page limit;
+                the selected pages are charged and count towards the 100-page limit;
                 the PDF itself may be longer.
             callback_url: An ``https`` URL the service POSTs to when the job ends.
                 Check each delivery with ``verify_webhook``.
@@ -494,7 +621,9 @@ class Image2PPTClient:
             and ``PAYLOAD_TOO_LARGE`` pre-flight failures), TooManySlidesError,
             InvalidPagesError, PagesOutOfRangeError, InvalidCallbackUrlError,
             InvalidNameError,
-            InsufficientCreditsError, RateLimitedError,
+            InsufficientCreditsError, RateLimitedError (after a resend, an
+            earlier attempt may have created the job: resend with
+            ``exc.idempotency_key``),
             IdempotencyKeyMismatchError (the key was used for a different request).
             ``APIConnectionError`` (``APITimeoutError`` for a per-request timeout),
             ``ServerError`` or ``IdempotencyKeyInProgressError`` once the retries
@@ -511,7 +640,11 @@ class Image2PPTClient:
         if "pages" in fields:
             parse_pages(fields["pages"])
         prepared = [self._prepare_file(path) for path in paths]
-        self._check_prepared(prepared, fields.get("pages"))
+        prepared, selection = self._fit_submission(prepared, fields.get("pages"))
+        if selection is None:
+            fields.pop("pages", None)
+        else:
+            fields["pages"] = selection
         return self._submit_with_key(lambda: self._post_files(prepared, fields, key), key)
 
     def submit_urls(
@@ -529,27 +662,28 @@ class Image2PPTClient:
 
         Instead of uploading, hand over ``https`` links; the service fetches them in
         order and converts them as one deck. The downloaded files are held to the
-        same limits as uploads (35MB each, 90MB together, 50 pages). File types are
+        same limits as uploads (35MB an image, 200MB a PDF, 200MB together, 100
+        pages). File types are
         judged by content, not by the link or its ``Content-Type``.
 
-        Downloading takes time — up to 60 seconds a link and 120 for the request —
-        so this call waits at least 180 seconds for an answer, whatever the client's
+        Downloading takes time — up to 120 seconds a link and 300 for the request —
+        so this call waits at least 900 seconds for an answer, whatever the client's
         ``timeout``. Retries and ``idempotency_key`` work exactly as in ``submit``.
         Only one submission by URL per account can be in flight at a time; another
         gets a ``RateLimitedError``.
 
         Args:
-            urls: 1–50 ``https`` links. Each must resolve to a public address.
+            urls: 1–100 ``https`` links. Each must resolve to a public address.
             locale, aspect_ratio, name, pages, callback_url, idempotency_key: as ``submit``.
                 With links the page total is not known here, so ``pages`` is only
-                checked for spelling and for selecting more than 50 pages.
+                checked for spelling and for selecting more than 100 pages.
 
         Raises:
             The errors of ``submit``, plus ``InvalidUrlError`` (a link was refused
             before downloading) and ``UrlFetchFailedError`` (a download failed; may
             be temporary). For those two — and ``InvalidFileError`` about a
             downloaded file — ``exc.index`` says which link, counting from 0.
-            ``InvalidParameterError`` for more than 50 links, raised locally.
+            ``InvalidParameterError`` for more than 100 links, raised locally.
         """
         urls = _string_list(urls, "urls")
         if not urls:
@@ -568,7 +702,7 @@ class Image2PPTClient:
                 f"{self.base_url}/api/v1/jobs",
                 json=body,
                 headers={"Idempotency-Key": key},
-                timeout=max(self.timeout, _URL_SUBMIT_MIN_TIMEOUT),
+                timeout=self._submit_timeout(),
             ),
             key,
         )
@@ -585,10 +719,15 @@ class Image2PPTClient:
         """Split files into submittable batches and create **one job per batch**.
 
         For a pile of files too big or too numerous for a single request. Batching
-        rules live in ``image2ppt._limits.plan_batches``: at most 80MB of file
-        content and at most 50 images per batch, and every PDF in a batch of its
-        own (the SDK does not parse PDFs, so only the server knows their page
-        count). Input order is preserved.
+        rules live in ``image2ppt._limits.plan_batches``: at most 180MB of file
+        content and at most 100 images per batch, and every PDF in a batch of its
+        own (the client does not count a PDF's pages, so only the server knows
+        them). Input order is preserved.
+
+        A PDF over its 200MB cap is rendered into page images when the optional
+        renderer is installed (``pip install "image2ppt[pdf]"``); those pages are
+        then batched like any other images. Without the renderer it is refused
+        before anything is submitted.
 
         **Each returned job produces its own PPTX.** There is no server-side merge
         — N batches means N decks. If you need exactly one deck, keep the
@@ -628,11 +767,13 @@ class Image2PPTClient:
             One pending ``Job`` per batch, in batch order.
 
         Raises:
-            InvalidFileError: A single file is over the 35MB per-file limit, so
-                no batching can carry it. Plus the same errors as ``submit`` for
+            InvalidFileError: A single file is over its per-file limit (35MB for
+                an image; 200MB for a PDF, unless the optional renderer is
+                installed), so no batching can carry it. Plus the same errors as ``submit`` for
                 each batch.
             RateLimitedError: Still rate limited after ``rate_limit_max_wait``
-                seconds of waiting.
+                seconds of waiting — or, when its message says so, after a resend
+                whose earlier attempt may have created the job (see ``submit``).
         """
         paths = _string_list(paths, "paths", paths=True)
         if not paths:
@@ -641,16 +782,14 @@ class Image2PPTClient:
 
         # Planning measures every file; the compressed bytes are then dropped and each
         # batch is prepared again when its turn comes, so memory holds one batch,
-        # not the whole pile. Compression is deterministic, so the sizes match.
-        batches = plan_batches(
-            UploadItem(path=item.path, size=item.size, is_pdf=not item.is_image)
-            for item in (self._prepare_file(path) for path in paths)
-        )
+        # not the whole pile. Compression and rendering are deterministic, so the
+        # sizes match.
+        batches = plan_batches(self._plan_items(paths))
         budget = _WaitBudget(self.rate_limit_max_wait)
         jobs: List[Job] = []
         for batch in batches:
             try:
-                files = [self._prepare_file(item.path) for item in batch]
+                files = self._prepare_batch(batch)
                 # Checked again: a file changed on disk since planning could push
                 # this batch over a limit, and an oversized request is cut off.
                 self._check_prepared(files, None)
@@ -827,8 +966,9 @@ class Image2PPTClient:
         Arguments mirror ``submit`` and ``wait``. For the synchronous
         "give me a batch of images, hand me back a PPTX" case.
 
-        One job, one PPTX — the files must fit in a single submission (90MB of
-        file content, 50 pages). For more than that, ``convert_all`` splits the pile
+        One job, one PPTX — the files must fit in a single submission (200MB of
+        file content, 100 pages; a PDF too large to send is rendered to images if
+        the optional renderer is installed, see ``submit``). For more than that, ``convert_all`` splits the pile
         and writes one PPTX per batch.
         """
         # Resolved here, not in submit: a wait or download that fails after the job
@@ -1009,6 +1149,12 @@ class Image2PPTClient:
         """``session.get``, through the one wrapper every exchange goes through."""
         return self._send(self._session.get, url, **kwargs)
 
+    def _submit_timeout(self) -> Tuple[float, float]:
+        """``(connect, read)`` for a submission: the client's own ``timeout`` to connect
+        and for each write of the body, at least ``_SUBMIT_ANSWER_MIN_TIMEOUT`` for the
+        answer. See ``_SUBMIT_ANSWER_MIN_TIMEOUT``."""
+        return (self.timeout, max(self.timeout, _SUBMIT_ANSWER_MIN_TIMEOUT))
+
     def _post(self, url: str, **kwargs: Any) -> requests.Response:
         """``session.post``, through the one wrapper every exchange goes through."""
         return self._send(self._session.post, url, **kwargs)
@@ -1048,11 +1194,17 @@ class Image2PPTClient:
         so every attempt sends the very same request under the same key — what lets
         the service recognise a resend.
 
-        A 429 is the server saying it did *not* take the submission — nothing was
-        created and nothing charged — so trying the same batch again is free. Both
-        flavors (per-minute page quota, concurrent-job cap) carry a ``Retry-After``
-        and are handled identically; when the header is missing we fall back to a
-        fixed wait. Other failures are retried inside ``_submit_with_key``.
+        A 429 to a first attempt is the server saying it did *not* take the
+        submission — the batch's key is new, so nothing was created and nothing
+        charged — and trying the same batch again is free. Both flavors (per-minute page quota, concurrent-job cap)
+        carry a ``Retry-After`` and are handled identically; when the header is
+        missing we fall back to a fixed wait. A 429 to a resend is waited out inside
+        ``_submit_with_key``; if that gives up, an earlier attempt may have created
+        the job, so the error goes straight to the caller instead of being retried
+        here as if nothing had been taken. The caller cannot rebuild this batch's
+        request to resend it under its key, so the error says to look for the job
+        with ``list_jobs()`` first and carries the batch's files as
+        ``batch_paths``. Other failures are retried inside ``_submit_with_key``.
 
         Two things stop this: the shared waiting ``budget``, and
         ``_MAX_BATCH_ATTEMPTS``. The budget bounds time spent waiting; the attempt
@@ -1065,9 +1217,19 @@ class Image2PPTClient:
         while True:
             try:
                 return self._submit_with_key(
-                    lambda: self._post_files(prepared, fields, key), key
+                    lambda: self._post_files(prepared, fields, key),
+                    key,
+                    resend_note=(
+                        "; an earlier attempt to send this batch may already have "
+                        "created its job — find it with list_jobs() before sending "
+                        "these files again (exc.batch_paths lists them; "
+                        "exc.idempotency_key is the key the batch was sent under)"
+                    ),
                 )
             except RateLimitedError as exc:
+                if getattr(exc, "_after_resend", False):
+                    exc.batch_paths = list(dict.fromkeys(item.path for item in prepared))
+                    raise
                 attempts_left -= 1
                 # On the last attempt, do not wait first: nothing follows the wait,
                 # so it would only delay the error the caller is already getting.
@@ -1078,28 +1240,205 @@ class Image2PPTClient:
         """Pre-flight, before a single byte goes out: an oversized request is not
         answered with an error, it is cut off — so it must never be sent."""
         for item in prepared:
-            check_file_size(item.path, item.size)
+            check_file_size(item.path, item.size, not item.is_image)
         check_submission(
             total_bytes=sum(item.size for item in prepared),
             image_pages=sum(1 for item in prepared if item.is_image),
             # A PDF's real page count is only known server-side; counting it as at
-            # least 1 is what stops "50 images + a PDF" from being sent as a
+            # least 1 is what stops "100 images + a PDF" from being sent as a
             # submission that is certain to come back over the page limit.
             pdf_files=sum(1 for item in prepared if not item.is_image),
             pages=pages,
         )
 
-    def _submit_with_key(self, send: Callable[[], requests.Response], key: str) -> Job:
+    def _fit_submission(
+        self, prepared: List[_PreparedFile], pages: Optional[str]
+    ) -> Tuple[List[_PreparedFile], Optional[str]]:
+        """Pre-flight for one submission, rendering oversized PDFs when that is the
+        only way it fits. Returns the files to send and the ``pages`` to send with them.
+
+        A submission that fits goes out exactly as given. One that does not — a PDF
+        over its per-file cap, or more file content than one request may carry —
+        can only be helped by rendering a PDF into page images, and only if the
+        optional renderer is installed; without it this raises the size error, with
+        a note on the renderer. Anything else over a limit (an image over its cap,
+        too many pages) raises as it always has: rendering cannot fix it.
+        """
+        for item in prepared:
+            if item.is_image:
+                check_file_size(item.path, item.size, False)
+        has_pdf = any(not item.is_image for item in prepared)
+        check_submission_pages(
+            image_pages=sum(1 for item in prepared if item.is_image),
+            pdf_files=sum(1 for item in prepared if not item.is_image),
+            pages=pages,
+        )
+        if _fits(prepared):
+            return prepared, pages
+        pdfium = load_renderer() if has_pdf else None
+        if pdfium is None:
+            try:
+                self._check_prepared(prepared, pages)
+            except InvalidFileError as exc:
+                if has_pdf:
+                    raise _with_renderer_hint(exc) from None
+                raise
+        return self._render_until_it_fits(pdfium, prepared, pages)
+
+    def _render_until_it_fits(
+        self, pdfium: Any, prepared: List[_PreparedFile], pages: Optional[str]
+    ) -> Tuple[List[_PreparedFile], Optional[str]]:
+        """Render PDFs into page images, largest first, until the submission fits.
+
+        Rules, shared with the Node SDK:
+          - Every PDF's pages are counted first, so the page limit — and ``pages``,
+            now that the total is known — are checked exactly, before anything is
+            rendered.
+          - With ``pages``, the selection is resolved here: a file with nothing
+            selected is left out, and a rendered PDF becomes
+            only its selected pages. What is sent is re-numbered to match, and when
+            every page sent is selected, no ``pages`` is sent at all.
+          - PDFs are rendered largest on disk first (ties: the earlier one), and only
+            until the submission fits. A PDF that is not rendered goes as it is.
+        """
+        docs: Dict[int, RenderablePdf] = {}
+        try:
+            for index, item in enumerate(prepared):
+                if not item.is_image:
+                    docs[index] = RenderablePdf(pdfium, item.path)
+            counts = [docs[i].page_count if i in docs else 1 for i in range(len(prepared))]
+            selection = normalize_pages(pages)
+            if selection is not None:
+                check_page_selection(selection, total_pages=sum(counts))
+                chosen = pages_per_file(parse_pages(selection), counts)
+            else:
+                if sum(counts) > MAX_PAGES_PER_JOB:
+                    raise TooManySlidesError(
+                        f"these files hold {sum(counts)} pages in one submission, over "
+                        f"the {MAX_PAGES_PER_JOB}-page-per-job limit; use submit_all() "
+                        "or convert_all() to split them into jobs automatically",
+                        code="TOO_MANY_SLIDES",
+                    )
+                chosen = [list(range(1, count + 1)) for count in counts]
+
+            # One slot per file still sent: what goes on the wire for it (the file,
+            # or once rendered its page images), how many pages that is, and which
+            # of them are selected.
+            slots = [
+                _Slot(files=[item], pages=counts[index], selected=chosen[index], index=index)
+                for index, item in enumerate(prepared)
+                if chosen[index]
+            ]
+            pdf_slots = sorted(
+                (slot for slot in slots if not slot.files[0].is_image),
+                key=lambda slot: (-slot.files[0].size, slot.index),
+            )
+            for slot in pdf_slots:
+                if _fits([f for s in slots for f in s.files]):
+                    break
+                doc, path = docs[slot.index], slot.files[0].path
+                slot.files = [self._prepare_rendered_page(doc, path, n) for n in slot.selected]
+                slot.pages = len(slot.selected)
+                slot.selected = list(range(1, slot.pages + 1))
+        finally:
+            for doc in docs.values():
+                doc.close()
+
+        files = [f for slot in slots for f in slot.files]
+        new_selection: Optional[str] = None
+        if selection is not None:
+            numbers: List[int] = []
+            offset = 0
+            for slot in slots:
+                numbers.extend(offset + n for n in slot.selected)
+                offset += slot.pages
+            if len(numbers) < offset:
+                new_selection = format_pages(numbers)
+        # The usual gate, on what will actually be sent. If rendering everything that
+        # could be rendered still does not fit, this is where that is raised.
+        self._check_prepared(files, new_selection)
+        return files, new_selection
+
+    def _prepare_rendered_page(self, doc: RenderablePdf, path: str, page: int) -> _PreparedFile:
+        """One page of a PDF, rendered and then prepared exactly like an uploaded image."""
+        payload, mime = compress_image_for_upload(doc.render_png(page), "image/png")
+        stem = os.path.splitext(os.path.basename(path))[0]
+        extension = ".jpg" if mime == "image/jpeg" else ".png"
+        return _PreparedFile(
+            filename=f"{stem}-page-{page}{extension}",
+            mime=mime,
+            payload=payload,
+            path=path,
+            size=len(payload),
+            is_image=True,
+            pdf_page=page,
+        )
+
+    def _plan_items(self, paths: Sequence[str]) -> Iterator[_BatchItem]:
+        """What ``submit_all`` plans with: each file's wire size — and, for a PDF over
+        its per-file cap, each of its pages rendered, if the optional renderer is
+        installed. Those pages are ordinary images to the planner."""
+        for path in paths:
+            item = self._prepare_file(path)
+            if item.is_image or item.size <= max_file_bytes(True):
+                yield _BatchItem(path=item.path, size=item.size, is_pdf=not item.is_image)
+                continue
+            pdfium = load_renderer()
+            if pdfium is None:
+                try:
+                    check_file_size(item.path, item.size, True)
+                except InvalidFileError as exc:
+                    raise _with_renderer_hint(exc) from None
+            with RenderablePdf(pdfium, item.path) as doc:
+                for page in range(1, doc.page_count + 1):
+                    rendered = self._prepare_rendered_page(doc, item.path, page)
+                    yield _BatchItem(
+                        path=item.path, size=rendered.size, is_pdf=False, pdf_page=page
+                    )
+
+    def _prepare_batch(self, batch: Sequence[UploadItem]) -> List[_PreparedFile]:
+        """Prepare one planned batch again, rendering its PDF pages again if it has any."""
+        docs: Dict[str, RenderablePdf] = {}
+        try:
+            files = []
+            for item in batch:
+                page = getattr(item, "pdf_page", None)
+                if page is None:
+                    files.append(self._prepare_file(item.path))
+                    continue
+                if item.path not in docs:
+                    docs[item.path] = RenderablePdf(load_renderer(), item.path)
+                files.append(self._prepare_rendered_page(docs[item.path], item.path, page))
+            return files
+        finally:
+            for doc in docs.values():
+                doc.close()
+
+    def _submit_with_key(
+        self,
+        send: Callable[[], requests.Response],
+        key: str,
+        resend_note: str = (
+            "; an earlier attempt of this call may already have created the job — "
+            "resend with the same idempotency_key (exc.idempotency_key), not without "
+            "it, or find the job with list_jobs()"
+        ),
+    ) -> Job:
         """Send one submission until its outcome is known; see ``submit`` for the rules.
 
         ``send`` makes one attempt and must send the identical request every time,
         under ``key``. Whatever finally escapes carries ``key`` as
         ``idempotency_key``, so the caller can resend safely.
 
-        A 429 is left to the caller on purpose. By the contract, resending the
-        same request under a key whose job exists is answered with that job (and
-        one still being processed with "in progress"), so a 429 here still means
-        nothing was taken.
+        A 429 to the *first* attempt is left to the caller: nothing was sent before
+        it, so with a new key nothing was taken. A 429 to a *resend* is different. An earlier
+        attempt of this call may have reached the service and created the job, and
+        a 429 does not say whether it did — so it is waited out like
+        ``IDEMPOTENCY_KEY_IN_PROGRESS``, on the same attempts and the same budget, and
+        resent under the same key. If that runs out, the error says an earlier
+        attempt may have created the job (``resend_note`` is appended to its
+        message) and is marked so ``_submit_batch`` does not wait it out as an
+        ordinary 429.
         """
         retries = iter(_SUBMIT_RETRY_DELAYS)
         in_progress_attempts = 0
@@ -1115,13 +1454,22 @@ class Image2PPTClient:
                         _response_header(resp.headers, "Idempotent-Replayed") or ""
                     ).strip().lower() == "true"
                     return job
-                except IdempotencyKeyInProgressError as exc:
+                except (IdempotencyKeyInProgressError, RateLimitedError) as exc:
+                    resent_429 = isinstance(exc, RateLimitedError)
+                    if resent_429 and attempt == 1:
+                        raise
                     in_progress_attempts += 1
-                    first = exc.retry_after if exc.retry_after is not None else 2.0
-                    delay = min(first * 1.5 ** (in_progress_attempts - 1), _IN_PROGRESS_WAIT_CAP)
+                    delay = max(
+                        exc.retry_after if exc.retry_after is not None else 0.0,
+                        _IN_PROGRESS_MIN_WAIT,
+                    )
                     if in_progress_attempts >= _IN_PROGRESS_MAX_ATTEMPTS or not (
                         in_progress_budget.spend(delay)
                     ):
+                        if resent_429:
+                            exc.message += resend_note
+                            exc.args = (exc.message,)
+                            exc._after_resend = True  # type: ignore[attr-defined]
                         raise
                 except (APIConnectionError, ServerError):
                     delay = next(retries, None)
@@ -1188,12 +1536,15 @@ class Image2PPTClient:
         if mime not in IMAGE_MIMES:
             # PDFs and other non-images: uploaded as-is and streamed from disk, so
             # the wire size is the size on disk.
+            size = os.path.getsize(path)
+            if size > MAX_IMAGE_FILE_BYTES:
+                _check_pdf_header(path, size)
             return _PreparedFile(
                 filename=filename,
                 mime=mime,
                 payload=None,
                 path=path,
-                size=os.path.getsize(path),
+                size=size,
                 is_image=False,
             )
 
@@ -1229,27 +1580,35 @@ class Image2PPTClient:
 
         PDFs are reopened and read from disk on every attempt; images go from the
         bytes compressed once in ``_prepare_file``, so a resend carries the same image
-        bytes as the first attempt.
+        bytes as the first attempt. The body is streamed — see ``_multipart`` for why
+        that is what lets a slow upload finish.
         """
-        opened = []
-        multipart = []
+        for item in prepared:
+            if item.payload is None:
+                # A PDF that has gone since it was measured fails here, before a
+                # connection is opened, as it always has — not halfway into the body.
+                os.stat(item.path)
+        body = MultipartBody(
+            fields,
+            [
+                (
+                    item.filename,
+                    item.payload if item.payload is not None else item.path,
+                    item.mime,
+                    item.size,
+                )
+                for item in prepared
+            ],
+        )
         try:
-            for item in prepared:
-                if item.payload is not None:
-                    multipart.append(("files", (item.filename, item.payload, item.mime)))
-                else:
-                    handle = open(item.path, "rb")
-                    opened.append(handle)
-                    multipart.append(("files", (item.filename, handle, item.mime)))
             return self._post(
                 f"{self.base_url}/api/v1/jobs",
-                files=multipart,
-                data=fields,
-                headers={"Idempotency-Key": key},
+                data=body,
+                headers={"Idempotency-Key": key, "Content-Type": body.content_type},
+                timeout=self._submit_timeout(),
             )
         finally:
-            for handle in opened:
-                handle.close()
+            body.close()
 
     def _guess_mime(self, filename: str) -> str:
         """MIME type for a supported extension; refuse anything else locally.

@@ -2,7 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { Readable } from "node:stream";
 // Imported from `node:timers` rather than taken off the global, and that is
@@ -27,13 +27,27 @@ import {
   MalformedResponseError,
   RateLimitedError,
   ServerError,
+  TooManySlidesError,
   exceptionFor,
 } from "./errors.js";
 import { compressImageForUpload } from "./compress.js";
 import type { CompressedImage } from "./compress.js";
-import { checkFileSize, checkPageSelection, checkSubmission, planBatches } from "./limits.js";
+import {
+  MAX_IMAGE_FILE_BYTES,
+  MAX_PAGES_PER_JOB,
+  MAX_UPLOAD_BYTES,
+  checkFileSize,
+  checkPageSelection,
+  checkSubmission,
+  checkSubmissionPages,
+  formatBytes,
+  maxFileBytes,
+  planBatches,
+} from "./limits.js";
 import type { UploadItem } from "./limits.js";
-import { isBlank, normalizePages, parsePages } from "./pages.js";
+import { formatPages, isBlank, normalizePages, pagesPerFile, parsePages } from "./pages.js";
+import { RENDERER_HINT, RenderablePdf, loadRenderer } from "./pdf-render.js";
+import type { PdfRenderer } from "./pdf-render.js";
 import type {
   Account,
   CancellationResult,
@@ -80,30 +94,49 @@ const MIN_RETRY_AFTER_SECONDS = 1;
  * Resending is safe only because every attempt carries the same `Idempotency-Key`:
  * if an earlier attempt did create the job, the service answers with that job
  * instead of creating a second one. The count stays small because each attempt can
- * re-upload up to 90MB.
+ * re-upload up to 200MB.
  */
 const SUBMIT_RETRY_DELAYS_MS = [1_000, 2_000];
 
 /**
- * Bounds on waiting out `IDEMPOTENCY_KEY_IN_PROGRESS` — an earlier attempt with the
- * same key that the service is still working on (typically one this client gave up
- * on after its idle timeout). Bounded by attempts as well as time for the reason
- * `MAX_BATCH_ATTEMPTS` gives: every attempt re-sends the whole body. The wait starts
- * at `Retry-After` and grows by half each time, up to the cap.
+ * Bounds on waiting out an earlier attempt with the same key that the service may
+ * still be working on (typically one this client gave up on after its idle
+ * timeout): `IDEMPOTENCY_KEY_IN_PROGRESS`, and a 429 to a resend — see
+ * `#submitWithKey`. Bounded by attempts as well as time for the reason
+ * `MAX_BATCH_ATTEMPTS` gives: every attempt re-sends the whole body. So the waits are
+ * few and long rather than many and short: each one is at least
+ * `IN_PROGRESS_MIN_WAIT_MS` (longer when `Retry-After` asks for it), which lets the 9
+ * waits between 10 attempts span the whole `IN_PROGRESS_MAX_WAIT_MS`. The up to 2
+ * resends after a dropped connection, a timeout or a 5xx (`SUBMIT_RETRY_DELAYS_MS`)
+ * are counted separately, so one call sends its request at most 12 times.
+ *
+ * This waiting is not taken from `rateLimitMaxWaitMs`: it is what keeps a resend from
+ * turning into a second job, so it is not cut short by a budget meant for ordinary
+ * rate limits.
  */
 const IN_PROGRESS_MAX_ATTEMPTS = 10;
-const IN_PROGRESS_MAX_WAIT_MS = 180_000;
-const IN_PROGRESS_WAIT_CAP_MS = 30_000;
+const IN_PROGRESS_MAX_WAIT_MS = 900_000;
+const IN_PROGRESS_MIN_WAIT_MS = IN_PROGRESS_MAX_WAIT_MS / (IN_PROGRESS_MAX_ATTEMPTS - 1);
 
 /**
- * Floor for the idle timeout of a submission by URL. The service may spend up to 120
- * seconds downloading before it answers at all, and nothing moves on the connection
- * meanwhile, so the client's usual 60 would give up on requests that are going fine.
+ * 429s that answered a resend and were not waited out: an earlier attempt may have
+ * created the job, so `#submitBatch` must not treat them as "nothing was taken".
  */
-const URL_SUBMIT_MIN_TIMEOUT_MS = 180_000;
+const AFTER_RESEND = new WeakSet<RateLimitedError>();
+
+/**
+ * Floor for how long a submission waits for its answer once the whole request has
+ * been sent. Nothing moves on the connection while the service works, and it may
+ * work for minutes before it answers: a submission by URL downloads every link
+ * first, and the answer to a large upload can take minutes too. The client's usual
+ * 60 would give up on requests that are going fine. While the body
+ * is still being sent, `timeoutMs` alone applies, so a stalled upload is still
+ * noticed quickly.
+ */
+export const SUBMIT_ANSWER_MIN_TIMEOUT_MS = 900_000;
 
 /** Most links one submission by URL may carry. */
-const MAX_URLS = 50;
+const MAX_URLS = 100;
 
 /** What `Idempotency-Key` may contain: 1–255 printable ASCII characters. */
 const IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,255}$/;
@@ -126,6 +159,34 @@ function resolveIdempotencyKey(key: unknown): string {
  * A string is iterable, so `submit("deck.pdf")` from plain JavaScript would
  * otherwise be read as one file per character.
  */
+/**
+ * Refuse a file named as a PDF that is over the image cap but is not a PDF.
+ *
+ * Only a PDF may be larger than `MAX_IMAGE_FILE_BYTES`, and the service tells a PDF
+ * by its first bytes, not by its name: a file over that size that does not start with
+ * `%PDF-` is rejected however it is submitted. Checked here, before any of it is
+ * uploaded — or, in `submitAll`, before earlier batches become jobs.
+ */
+async function checkPdfHeader(path: string, size: number): Promise<void> {
+  const head = Buffer.alloc(5);
+  const handle = await open(path, "r");
+  let read: number;
+  try {
+    ({ bytesRead: read } = await handle.read(head, 0, 5, 0));
+  } finally {
+    await handle.close();
+  }
+  if (read < 5 || head.toString("latin1") !== "%PDF-") {
+    throw new InvalidFileError(
+      `"${path}" is ${formatBytes(size)} and named as a PDF, but it does not start ` +
+        `with "%PDF-", so it is not one; only a PDF may be over the ` +
+        `${formatBytes(MAX_IMAGE_FILE_BYTES)} per-file limit, and the server rejects ` +
+        "this file however it is submitted. Nothing was uploaded",
+      { code: "INVALID_FILE" },
+    );
+  }
+}
+
 /** How long to wait before retrying a 429: `Retry-After`, else a fixed wait. */
 function rateLimitDelayMs(err: RateLimitedError): number {
   return err.retryAfter != null ? err.retryAfter * 1000 : RATE_LIMIT_FALLBACK_WAIT_MS;
@@ -211,6 +272,40 @@ interface PreparedFile {
   buffer?: Buffer;
   size: number;
   isImage: boolean;
+  /**
+   * Set on an image rendered from a PDF too large to send: the page (counted from 1)
+   * of the PDF at `path` that it shows.
+   */
+  pdfPage?: number;
+}
+
+/**
+ * One file of a submission while PDFs are being rendered; see
+ * `Image2PPTClient.#renderUntilItFits`.
+ */
+interface Slot {
+  /** What goes on the wire for it: the file, or once rendered its page images. */
+  files: PreparedFile[];
+  /** How many pages that is. */
+  pages: number;
+  /** Which of them are selected, counted from 1. */
+  selected: number[];
+  /** Its position in the submission as given. */
+  index: number;
+}
+
+/** Whether every file is within its per-file cap and the total within the request cap. */
+function fits(files: PreparedFile[]): boolean {
+  return (
+    files.every((file) => file.size <= maxFileBytes(!file.isImage)) &&
+    files.reduce((total, file) => total + file.size, 0) <= MAX_UPLOAD_BYTES
+  );
+}
+
+/** The same size error, plus how the optional renderer would have avoided it. */
+function withRendererHint(err: unknown): unknown {
+  if (!(err instanceof InvalidFileError)) return err;
+  return new InvalidFileError(`${err.message}. ${RENDERER_HINT}`, { code: err.code });
 }
 
 interface PreparedUploadItem extends UploadItem {
@@ -250,6 +345,12 @@ function fileChanged(path: string, measured: number, actual: number): Image2PPTE
  * A request that never gets a response at all is still covered: the clock starts
  * when the watchdog is built and nothing kicks it.
  *
+ * A request can have a longer budget for one stretch: from the moment its whole body
+ * has been handed over (`bodySent()`) until the answer arrives (`answered()`). That
+ * is the wait for the service to do its work — a submission is quiet then by design
+ * — and it is the only stretch that budget covers. Before it, a stalled upload is
+ * caught on `timeoutMs`; after it, a stalled download is too.
+ *
  * The abort reason is an `APITimeoutError` rather than a bare signal, and that is
  * deliberate. `fetch` rejects with whatever the signal was aborted with, and the
  * multipart body's own errors only reach the caller if they are `Image2PPTError`s
@@ -259,13 +360,33 @@ function fileChanged(path: string, measured: number, actual: number): Image2PPTE
 class IdleWatchdog {
   readonly #controller = new AbortController();
   readonly #timeoutMs: number;
-  readonly #describe: string;
+  readonly #answerTimeoutMs: number;
+  readonly #describe: (ms: number, waitingForAnswer: boolean) => string;
+  #currentMs: number;
   #timer: ReturnType<typeof setTimer> | undefined;
   #stopped = false;
 
-  constructor(timeoutMs: number, describe: string) {
+  constructor(
+    timeoutMs: number,
+    describe: (ms: number, waitingForAnswer: boolean) => string,
+    answerTimeoutMs = timeoutMs,
+  ) {
     this.#timeoutMs = timeoutMs;
+    this.#answerTimeoutMs = Math.max(timeoutMs, answerTimeoutMs);
+    this.#currentMs = timeoutMs;
     this.#describe = describe;
+    this.kick();
+  }
+
+  /** The whole request body is out: wait for the answer on the answer budget. */
+  bodySent(): void {
+    this.#currentMs = this.#answerTimeoutMs;
+    this.kick();
+  }
+
+  /** The answer arrived: back to the ordinary budget, with the clock started over. */
+  answered(): void {
+    this.#currentMs = this.#timeoutMs;
     this.kick();
   }
 
@@ -277,10 +398,12 @@ class IdleWatchdog {
   kick(): void {
     if (this.#stopped) return;
     if (this.#timer !== undefined) clearTimer(this.#timer);
+    const ms = this.#currentMs;
+    const waitingForAnswer = ms !== this.#timeoutMs;
     this.#timer = setTimer(() => {
       this.#stopped = true;
-      this.#controller.abort(new APITimeoutError(this.#describe));
-    }, this.#timeoutMs);
+      this.#controller.abort(new APITimeoutError(this.#describe(ms, waitingForAnswer)));
+    }, ms);
     // The watchdog must never be the reason a process stays alive: a caller who
     // has stopped awaiting this request should not be held open by its timer.
     this.#timer.unref?.();
@@ -298,6 +421,7 @@ function buildMultipart(
   files: PreparedFile[],
   formFields: Record<string, string>,
   onChunk: () => void,
+  onEnd: () => void,
 ): {
   body: RequestBody;
   contentType: string;
@@ -377,7 +501,9 @@ function buildMultipart(
       yield moving(chunk("\r\n"));
     }
     for (const value of fields) yield moving(chunk(value));
-    yield moving(chunk(trailer));
+    // The last piece: once it is handed over, what is left is the service's answer.
+    onEnd();
+    yield chunk(trailer);
   }
   const source = Readable.from(chunks());
   // The body can refuse to finish — a file rewritten underneath the upload. That
@@ -624,10 +750,18 @@ export class Image2PPTClient {
    * Submit a batch of files and create a conversion job.
    *
    * Checked locally before anything is uploaded: the files must add up to at most
-   * 90MB and at most 50 pages (the pages *selected*, when `pages` is given), and
+   * 200MB and at most 100 pages (the pages *selected*, when `pages` is given), and
    * `pages` must be spelled correctly. Over a limit this throws without opening a
    * connection — going over the size cap on the wire does not come back as a clean
    * error, it comes back as a dead connection.
+   *
+   * **A PDF too large to send** — over its 200MB cap, or pushing the request past
+   * 200MB — is rendered into page images on the client, if the optional renderer is
+   * installed (`npm install @hyzyla/pdfium@2`), and the images are sent instead. Only
+   * as many PDFs as it takes, largest first; a PDF that fits is always sent as it
+   * is. With `pages`, only the selected pages are rendered, and the selection is
+   * applied here rather than sent as given. Without the renderer, such a submission
+   * is refused locally, as before.
    *
    * **Every submission carries an `Idempotency-Key`**, and that is what makes a
    * failed one safe to resend: if an earlier attempt did create the job, the service
@@ -635,23 +769,33 @@ export class Image2PPTClient {
    * a second one. So this call resends by itself, always with the same key, when the
    * outcome is unknown — a dropped connection, an idle timeout, or a 5xx (up to 2
    * more attempts, 1s and 2s apart) — and waits out `IDEMPOTENCY_KEY_IN_PROGRESS`, an
-   * earlier attempt the service is still working on (up to 10 attempts / 3 minutes).
-   * A 429 is not retried here; `submitAll` waits those out.
+   * earlier attempt the service is still working on (up to 10 such answers / 900
+   * seconds, at least 100 seconds apart, since every attempt sends the files again;
+   * the 2 resends above are counted separately, so the request goes out at most 12
+   * times). A 429 to the first attempt is not retried here — with a new key nothing
+   * was created, and `submitAll` waits those out. A 429 to a resend is waited out the
+   * same way as `IDEMPOTENCY_KEY_IN_PROGRESS`, because an earlier attempt may already
+   * have created the job; if that runs out, the `RateLimitedError` says so. Neither
+   * wait is taken from `rateLimitMaxWaitMs`: it guards against a second job, not
+   * against rate limits.
    *
    * If it still fails, the key is on the error as `err.idempotencyKey`. Calling
    * `submit` again with that key and the same files and options is safe for 24
    * hours; calling it without the key may create a second job.
    *
-   * @param paths Local file paths (one or more). png/jpeg/webp/gif/pdf, each ≤ 35MB,
-   *   and ≤ 90MB of file content per request. An image is 1 page, a PDF is its page
-   *   count; the total must be ≤ 50 pages. For more files than one request can hold,
-   *   use `submitAll` / `convertAll`.
+   * @param paths Local file paths (one or more). png/jpeg/webp/gif/pdf: each image
+   *   ≤ 35MB (after compression), each PDF ≤ 200MB, and ≤ 200MB of file content per
+   *   request. An image is 1 page, a PDF is its page count; the total must be ≤ 100
+   *   pages. For more files than one request can hold, use `submitAll` /
+   *   `convertAll`.
    * @returns A `Job` with status `pending` (for a replay: the job's current status),
    *   plus `slideCount` and `creditsReserved`.
    * @throws InvalidFileError Including the local `PAYLOAD_TOO_LARGE` pre-flight failure.
    * @throws InvalidPagesError / PagesOutOfRangeError / TooManySlidesError A selection
    *   that is certain to be refused, before anything is sent.
    * @throws IdempotencyKeyMismatchError The key was used for a different request.
+   * @throws RateLimitedError Rate limited. After a resend, an earlier attempt may have
+   *   created the job: resend with `err.idempotencyKey`.
    * @throws APIConnectionError / ServerError / IdempotencyKeyInProgressError Once the
    *   retries above run out.
    */
@@ -666,8 +810,12 @@ export class Image2PPTClient {
     // and count wait for the page total, so the error is the one the service would
     // give.
     if (fields.pages !== undefined) parsePages(fields.pages);
-    const files = await this.#prepareFiles(list);
-    checkPrepared(files, fields.pages);
+    const { files, pages } = await this.#fitSubmission(
+      await this.#prepareFiles(list),
+      fields.pages,
+    );
+    if (pages === undefined) delete fields.pages;
+    else fields.pages = pages;
     return this.#submitWithKey(() => this.#postFiles(files, fields, key), key);
   }
 
@@ -676,23 +824,24 @@ export class Image2PPTClient {
    *
    * Instead of uploading, hand over `https` links; the service fetches them in order
    * and converts them as one deck. The downloaded files are held to the same limits
-   * as uploads (35MB each, 90MB together, 50 pages). File types are judged by
+   * as uploads (35MB an image, 200MB a PDF, 200MB together, 100 pages). File types
+   * are judged by
    * content, not by the link or its `Content-Type`.
    *
-   * Downloading takes time — up to 60 seconds a link and 120 for the request — so
-   * this call waits at least 180 seconds for an answer, whatever the client's
+   * Downloading takes time — up to 120 seconds a link and 300 for the request — so
+   * this call waits at least 900 seconds for an answer, whatever the client's
    * `timeoutMs`. Retries and `idempotencyKey` work exactly as in `submit`. Only one
    * submission by URL per account can be in flight at a time; another gets a
    * `RateLimitedError`.
    *
-   * @param urls 1–50 `https` links. Each must resolve to a public address.
+   * @param urls 1–100 `https` links. Each must resolve to a public address.
    * @param options As `submit`. With links the page total is not known here, so
-   *   `pages` is only checked for spelling and for selecting more than 50 pages.
+   *   `pages` is only checked for spelling and for selecting more than 100 pages.
    * @throws InvalidUrlError A link was refused before downloading.
    * @throws UrlFetchFailedError A download failed; may be temporary. For these two —
    *   and `InvalidFileError` about a downloaded file — `err.index` says which link,
    *   counting from 0.
-   * @throws InvalidParameterError More than 50 links, thrown locally.
+   * @throws InvalidParameterError More than 100 links, thrown locally.
    */
   async submitUrls(urls: string[], options: SubmitOptions = {}): Promise<Job> {
     const list = stringList(urls, "urls");
@@ -718,7 +867,7 @@ export class Image2PPTClient {
             contentLength: body.byteLength,
           }),
           headers: { "Idempotency-Key": key },
-          timeoutMs: Math.max(this.timeoutMs, URL_SUBMIT_MIN_TIMEOUT_MS),
+          answerTimeoutMs: SUBMIT_ANSWER_MIN_TIMEOUT_MS,
           consume: (res) => this.#parseSubmission(res),
         }),
       key,
@@ -729,9 +878,14 @@ export class Image2PPTClient {
    * Split files into submittable batches and create **one job per batch**.
    *
    * For a pile of files too big or too numerous for a single request. Batching
-   * rules live in `planBatches`: at most 80MB of file content and at most 50
-   * images per batch, and every PDF in a batch of its own (the SDK does not parse
-   * PDFs, so only the server knows their page count). Input order is preserved.
+   * rules live in `planBatches`: at most 180MB of file content and at most 100
+   * images per batch, and every PDF in a batch of its own (the client does not count
+   * a PDF's pages, so only the server knows them). Input order is preserved.
+   *
+   * A PDF over its 200MB cap is rendered into page images when the optional renderer
+   * is installed (`npm install @hyzyla/pdfium@2`); those pages are then batched like
+   * any other images. Without the renderer it is refused before anything is
+   * submitted.
    *
    * **Each returned job produces its own PPTX.** There is no server-side merge —
    * N batches means N decks. If you need exactly one deck, keep the submission
@@ -756,9 +910,12 @@ export class Image2PPTClient {
    * them later; do not resubmit those files.
    *
    * @returns One pending `Job` per batch, in batch order.
-   * @throws InvalidFileError A single file is over the 35MB per-file limit, so no
+   * @throws InvalidFileError A single file is over its per-file limit (35MB for an
+   *   image; 200MB for a PDF, unless the optional renderer is installed), so no
    *   batching can carry it.
-   * @throws RateLimitedError Still rate limited after `rateLimitMaxWaitMs`.
+   * @throws RateLimitedError Still rate limited after `rateLimitMaxWaitMs` — or, when its
+   *   message says so, after a resend whose earlier attempt may have created the job
+   *   (see `submit`).
    */
   async submitAll(paths: string[], options: SubmitAllOptions = {}): Promise<Job[]> {
     const list = stringList(paths, "paths");
@@ -766,7 +923,7 @@ export class Image2PPTClient {
       throw new Error("at least one file is required");
     }
     const fields = batchFields(options);
-    const files = await this.#prepareFiles(list);
+    const files = await this.#expandOversizedPdfs(await this.#prepareFiles(list));
     const batches = planBatches(
       files.map((file): PreparedUploadItem => ({
         path: file.path,
@@ -779,13 +936,13 @@ export class Image2PPTClient {
     const jobs: Job[] = [];
     for (const batch of batches) {
       try {
-        jobs.push(
-          await this.#submitBatch(
-            batch.map((item) => (item as PreparedUploadItem).file),
-            fields,
-            budget,
-          ),
+        const batchFiles = await this.#renderBatch(
+          batch.map((item) => (item as PreparedUploadItem).file),
         );
+        // Checked again: a page rendered again for sending could come out larger
+        // than planned, and an oversized request is cut off, not answered.
+        checkPrepared(batchFiles, undefined);
+        jobs.push(await this.#submitBatch(batchFiles, fields, budget));
       } catch (err) {
         // Whatever went wrong, the earlier batches are already jobs on the server
         // with credits reserved. Losing the ids would mean the caller paid for
@@ -968,9 +1125,10 @@ export class Image2PPTClient {
   /**
    * One-shot: submit → wait for completion → download to `destPath`.
    *
-   * One job, one PPTX — the files must fit in a single submission (90MB of file
-   * content, 50 pages). For more than that, `convertAll` splits the pile and writes
-   * one PPTX per batch.
+   * One job, one PPTX — the files must fit in a single submission (200MB of file
+   * content, 100 pages; a PDF too large to send is rendered to images if the optional
+   * renderer is installed, see `submit`). For more than that, `convertAll` splits the
+   * pile and writes one PPTX per batch.
    */
   async convert(
     paths: string[],
@@ -1121,11 +1279,17 @@ export class Image2PPTClient {
    * same request under the same key, which is what lets the service recognise a
    * resend.
    *
-   * A 429 is the server saying it did *not* take the submission — nothing was
-   * created and nothing charged — so trying the same batch again is free. Both
-   * flavors (per-minute page quota, concurrent-job cap) carry a `Retry-After` and are
-   * handled identically; when the header is missing we fall back to a fixed wait.
-   * Other failures are retried inside `#submitWithKey`.
+   * A 429 to a first attempt is the server saying it did *not* take the submission —
+   * the batch's key is new, so nothing was created and nothing charged — and trying
+   * the same batch again is free.
+   * Both flavors (per-minute page quota, concurrent-job cap) carry a `Retry-After` and
+   * are handled identically; when the header is missing we fall back to a fixed wait.
+   * A 429 to a resend is waited out inside `#submitWithKey`; if that gives up, an
+   * earlier attempt may have created the job, so the error goes straight to the
+   * caller instead of being retried here as if nothing had been taken. The caller
+   * cannot rebuild this batch's request to resend it under its key, so the error says
+   * to look for the job with `listJobs()` first and carries the batch's files as
+   * `batchPaths`. Other failures are retried inside `#submitWithKey`.
    */
   async #submitBatch(
     files: PreparedFile[],
@@ -1140,9 +1304,19 @@ export class Image2PPTClient {
     let attemptsLeft = MAX_BATCH_ATTEMPTS;
     for (;;) {
       try {
-        return await this.#submitWithKey(() => this.#postFiles(files, fields, key), key);
+        return await this.#submitWithKey(
+          () => this.#postFiles(files, fields, key),
+          key,
+          "; an earlier attempt to send this batch may already have created its job — " +
+            "find it with listJobs() before sending these files again (err.batchPaths " +
+            "lists them; err.idempotencyKey is the key the batch was sent under)",
+        );
       } catch (err) {
         if (!(err instanceof RateLimitedError)) throw err;
+        if (AFTER_RESEND.has(err)) {
+          err.batchPaths = [...new Set(files.map((file) => file.path))];
+          throw err;
+        }
         attemptsLeft -= 1;
         // On the last attempt, do not wait first: nothing follows the wait, so it
         // would only delay the error the caller is already getting.
@@ -1158,11 +1332,22 @@ export class Image2PPTClient {
    * `key`. Whatever finally escapes carries `key` as `idempotencyKey`, so the caller
    * can resend safely.
    *
-   * A 429 is left to the caller on purpose. By the contract, resending the same
-   * request under a key whose job exists is answered with that job (and one still
-   * being processed with "in progress"), so a 429 here still means nothing was taken.
+   * A 429 to the *first* attempt is left to the caller: nothing was sent before it,
+   * so with a new key nothing was taken. A 429 to a *resend* is different. An earlier attempt of
+   * this call may have reached the service and created the job, and a 429 does not
+   * say whether it did — so it is waited out like `IDEMPOTENCY_KEY_IN_PROGRESS`, on
+   * the same attempts and the same budget, and resent under the same key. If that
+   * runs out, the error says an earlier attempt may have created the job
+   * (`resendNote` is appended to its message) and is marked (`AFTER_RESEND`) so
+   * `#submitBatch` does not wait it out as an ordinary 429.
    */
-  async #submitWithKey(send: () => Promise<Job>, key: string): Promise<Job> {
+  async #submitWithKey(
+    send: () => Promise<Job>,
+    key: string,
+    resendNote = "; an earlier attempt of this call may already have created the job — " +
+      "resend with the same idempotencyKey (err.idempotencyKey), not without it, or " +
+      "find the job with listJobs()",
+  ): Promise<Job> {
     let retriesUsed = 0;
     let inProgressAttempts = 0;
     const inProgressBudget = new WaitBudget(IN_PROGRESS_MAX_WAIT_MS);
@@ -1171,17 +1356,18 @@ export class Image2PPTClient {
         try {
           return await send();
         } catch (err) {
-          if (err instanceof IdempotencyKeyInProgressError) {
+          const resent429 = err instanceof RateLimitedError && attempt > 1;
+          if (err instanceof IdempotencyKeyInProgressError || resent429) {
             inProgressAttempts += 1;
-            const firstMs = (err.retryAfter ?? 2) * 1000;
-            const delay = Math.min(
-              firstMs * 1.5 ** (inProgressAttempts - 1),
-              IN_PROGRESS_WAIT_CAP_MS,
-            );
+            const delay = Math.max((err.retryAfter ?? 0) * 1000, IN_PROGRESS_MIN_WAIT_MS);
             if (
               inProgressAttempts >= IN_PROGRESS_MAX_ATTEMPTS ||
               !(await inProgressBudget.spend(delay))
             ) {
+              if (resent429) {
+                err.message += resendNote;
+                AFTER_RESEND.add(err);
+              }
               throw err;
             }
             continue;
@@ -1265,6 +1451,235 @@ export class Image2PPTClient {
     return prepared;
   }
 
+  /**
+   * Pre-flight for one submission, rendering oversized PDFs when that is the only
+   * way it fits. Resolves to the files to send and the `pages` to send with them.
+   *
+   * A submission that fits goes out exactly as given. One that does not — a PDF over
+   * its per-file cap, or more file content than one request may carry — can only be
+   * helped by rendering a PDF into page images, and only if the optional renderer is
+   * installed; without it this throws the size error, with a note on the renderer.
+   * Anything else over a limit (an image over its cap, too many pages) throws as it
+   * always has: rendering cannot fix it.
+   */
+  async #fitSubmission(
+    files: PreparedFile[],
+    pages: string | undefined,
+  ): Promise<{ files: PreparedFile[]; pages: string | undefined }> {
+    for (const file of files) {
+      if (file.isImage) checkFileSize(file.path, file.size, false);
+    }
+    const pdfCount = files.filter((file) => !file.isImage).length;
+    checkSubmissionPages(files.length - pdfCount, pdfCount, pages);
+    if (fits(files)) return { files, pages };
+    const renderer = pdfCount ? await loadRenderer() : undefined;
+    if (renderer === undefined) {
+      try {
+        checkPrepared(files, pages);
+      } catch (err) {
+        throw pdfCount ? withRendererHint(err) : err;
+      }
+    }
+    try {
+      return await this.#renderUntilItFits(renderer!, files, pages);
+    } finally {
+      renderer!.destroy();
+    }
+  }
+
+  /**
+   * Render PDFs into page images, largest first, until the submission fits.
+   *
+   * Rules, shared with the Python SDK:
+   * - Every PDF's pages are counted first, so the page limit — and `pages`, now that
+   *   the total is known — are checked exactly, before anything is rendered.
+   * - With `pages`, the selection is resolved here: a file with nothing selected
+   *   is left out, and a rendered PDF becomes only its
+   *   selected pages. What is sent is re-numbered to match, and when every page sent
+   *   is selected, no `pages` is sent at all.
+   * - PDFs are rendered largest on disk first (ties: the earlier one), and only
+   *   until the submission fits. A PDF that is not rendered goes as it is.
+   */
+  async #renderUntilItFits(
+    renderer: PdfRenderer,
+    prepared: PreparedFile[],
+    pages: string | undefined,
+  ): Promise<{ files: PreparedFile[]; pages: string | undefined }> {
+    const selection = normalizePages(pages);
+    // One PDF open at a time: the renderer reads a PDF into its memory whole, so
+    // holding them all would need the sum of their sizes rather than the largest.
+    const counts: number[] = [];
+    for (const file of prepared) {
+      if (file.isImage) {
+        counts.push(1);
+        continue;
+      }
+      const doc = await RenderablePdf.open(renderer, file.path);
+      counts.push(doc.pageCount);
+      doc.close();
+    }
+    const total = counts.reduce((sum, count) => sum + count, 0);
+    let chosen: number[][];
+    if (selection !== undefined) {
+      checkPageSelection(selection, total);
+      chosen = pagesPerFile(parsePages(selection), counts);
+    } else {
+      if (total > MAX_PAGES_PER_JOB) {
+        throw new TooManySlidesError(
+          `these files hold ${total} pages in one submission, over the ` +
+            `${MAX_PAGES_PER_JOB}-page-per-job limit; use submitAll() or convertAll() ` +
+            "to split them into jobs automatically",
+          { code: "TOO_MANY_SLIDES" },
+        );
+      }
+      chosen = counts.map((count) => Array.from({ length: count }, (_, i) => i + 1));
+    }
+
+    const slots = prepared.flatMap((file, index): Slot[] =>
+      chosen[index]!.length
+        ? [{ files: [file], pages: counts[index]!, selected: chosen[index]!, index }]
+        : [],
+    );
+    const pdfSlots = slots
+      .filter((slot) => !slot.files[0]!.isImage)
+      .sort((a, b) => b.files[0]!.size - a.files[0]!.size || a.index - b.index);
+    for (const slot of pdfSlots) {
+      if (fits(slots.flatMap((s) => s.files))) break;
+      const path = slot.files[0]!.path;
+      const doc = await RenderablePdf.open(renderer, path);
+      const rendered: PreparedFile[] = [];
+      try {
+        for (const page of slot.selected) {
+          rendered.push(await this.#prepareRenderedPage(doc, path, page));
+        }
+      } finally {
+        doc.close();
+      }
+      slot.files = rendered;
+      slot.pages = rendered.length;
+      slot.selected = rendered.map((_, i) => i + 1);
+    }
+
+    const files = slots.flatMap((slot) => slot.files);
+    let newSelection: string | undefined;
+    if (selection !== undefined) {
+      const numbers: number[] = [];
+      let offset = 0;
+      for (const slot of slots) {
+        for (const page of slot.selected) numbers.push(offset + page);
+        offset += slot.pages;
+      }
+      if (numbers.length < offset) newSelection = formatPages(numbers);
+    }
+    // The usual gate, on what will actually be sent. If rendering everything that
+    // could be rendered still does not fit, this is where that is thrown.
+    checkPrepared(files, newSelection);
+    return { files, pages: newSelection };
+  }
+
+  /**
+   * What `submitAll` plans with: each file as prepared — and, for a PDF over its
+   * per-file cap, each of its pages rendered, if the optional renderer is installed.
+   * Those pages are ordinary images to the planner.
+   *
+   * A rendered page is kept only as its size and page number, not its bytes: a PDF
+   * large enough to land here can have hundreds of pages, and holding every one of
+   * them would make memory grow with the page count. `#renderBatch` renders a
+   * batch's pages again just before that batch is sent — the same page renders to
+   * the same bytes, so the plan still holds. The Python SDK does the same.
+   */
+  async #expandOversizedPdfs(files: PreparedFile[]): Promise<PreparedFile[]> {
+    if (!files.some((file) => !file.isImage && file.size > maxFileBytes(true))) return files;
+    const renderer = await loadRenderer();
+    const expanded: PreparedFile[] = [];
+    try {
+      for (const file of files) {
+        if (file.isImage || file.size <= maxFileBytes(true)) {
+          expanded.push(file);
+          continue;
+        }
+        if (renderer === undefined) {
+          try {
+            checkFileSize(file.path, file.size, true);
+          } catch (err) {
+            throw withRendererHint(err);
+          }
+        }
+        const doc = await RenderablePdf.open(renderer!, file.path);
+        try {
+          for (let page = 1; page <= doc.pageCount; page++) {
+            const planned = await this.#prepareRenderedPage(doc, file.path, page);
+            delete planned.buffer;
+            expanded.push(planned);
+          }
+        } finally {
+          doc.close();
+        }
+      }
+    } finally {
+      renderer?.destroy();
+    }
+    return expanded;
+  }
+
+  /**
+   * One planned batch, ready to send: the PDF pages `#expandOversizedPdfs` planned are
+   * rendered again, one PDF open at a time. Called once per batch, before its retry
+   * loop, so every attempt sends the same bytes.
+   */
+  async #renderBatch(files: PreparedFile[]): Promise<PreparedFile[]> {
+    if (files.every((file) => file.pdfPage === undefined || file.buffer !== undefined)) {
+      return files;
+    }
+    const renderer = await loadRenderer();
+    if (renderer === undefined) {
+      // Planning rendered these pages, so the renderer was there a moment ago.
+      throw new Image2PPTError("the optional PDF renderer is no longer available");
+    }
+    let doc: RenderablePdf | undefined;
+    let docPath: string | undefined;
+    try {
+      const ready: PreparedFile[] = [];
+      for (const file of files) {
+        if (file.pdfPage === undefined || file.buffer !== undefined) {
+          ready.push(file);
+          continue;
+        }
+        if (doc === undefined || docPath !== file.path) {
+          doc?.close();
+          doc = undefined;
+          doc = await RenderablePdf.open(renderer, file.path);
+          docPath = file.path;
+        }
+        ready.push(await this.#prepareRenderedPage(doc, file.path, file.pdfPage));
+      }
+      return ready;
+    } finally {
+      doc?.close();
+      renderer.destroy();
+    }
+  }
+
+  /** One page of a PDF, rendered and then prepared exactly like an uploaded image. */
+  async #prepareRenderedPage(
+    doc: RenderablePdf,
+    path: string,
+    page: number,
+  ): Promise<PreparedFile> {
+    const { buffer, mime } = await compressImageForUpload(await doc.renderPng(page), "image/png");
+    const name = basename(path);
+    const stem = name.slice(0, Math.max(0, name.length - extname(name).length));
+    return {
+      path,
+      name: `${stem}-page-${page}${mime === "image/jpeg" ? ".jpg" : ".png"}`,
+      mime,
+      buffer,
+      size: buffer.byteLength,
+      isImage: true,
+      pdfPage: page,
+    };
+  }
+
   /** Resolve one path to its exact multipart metadata and wire size. */
   async #prepareFile(path: string): Promise<PreparedFile> {
     const name = basename(path);
@@ -1272,13 +1687,9 @@ export class Image2PPTClient {
     if (!isImageMime(mime)) {
       // PDF files are only stat-ed here; their bytes are streamed while building the
       // multipart body so a large document never occupies client memory.
-      return {
-        path,
-        name,
-        mime,
-        size: (await stat(path)).size,
-        isImage: false,
-      };
+      const size = (await stat(path)).size;
+      if (size > MAX_IMAGE_FILE_BYTES) await checkPdfHeader(path, size);
+      return { path, name, mime, size, isImage: false };
     }
 
     // Read outside the try: a missing or unreadable path is a filesystem problem, not
@@ -1329,8 +1740,15 @@ export class Image2PPTClient {
   ): Promise<Job> {
     return this.#request("POST", "/api/v1/jobs", {
       // Rebuilt per attempt: a retry needs a body that has not been consumed.
-      body: (watchdog) => buildMultipart(files, fields, () => watchdog.kick()),
+      body: (watchdog) =>
+        buildMultipart(
+          files,
+          fields,
+          () => watchdog.kick(),
+          () => watchdog.bodySent(),
+        ),
       headers: { "Idempotency-Key": key },
+      answerTimeoutMs: SUBMIT_ANSWER_MIN_TIMEOUT_MS,
       consume: (res) => this.#parseSubmission(res),
     });
   }
@@ -1382,18 +1800,29 @@ export class Image2PPTClient {
       consume: (res: Response, watchdog: IdleWatchdog) => Promise<T>;
       /** Extra request headers, e.g. `Idempotency-Key`. */
       headers?: Record<string, string>;
-      /** Idle timeout for this request, when it must differ from the client's. */
-      timeoutMs?: number;
+      /**
+       * Floor for the wait between the body being sent and the answer arriving, for
+       * a request the service may legitimately take a while to answer. Raised to the
+       * client's `timeoutMs` if that is longer.
+       */
+      answerTimeoutMs?: number;
     },
   ): Promise<T> {
-    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const timeoutMs = this.timeoutMs;
     const watchdog = new IdleWatchdog(
       timeoutMs,
-      `request to ${path} went ${timeoutMs}ms with no data moving ` +
-        "(timeoutMs is an idle timeout, not a limit on how long a transfer may take)",
+      (ms, waitingForAnswer) =>
+        waitingForAnswer
+          ? `request to ${path} was sent but got no answer within ${ms}ms`
+          : `request to ${path} went ${ms}ms with no data moving ` +
+            "(timeoutMs is an idle timeout, not a limit on how long a transfer may take)",
+      options.answerTimeoutMs,
     );
     try {
       const payload = options.body?.(watchdog);
+      // A body given whole (not a stream) goes out with the request, so the wait
+      // for the answer starts right away. A streamed body says so itself at its end.
+      if (payload !== undefined && payload.body instanceof Uint8Array) watchdog.bodySent();
       let res: Response;
       try {
         res = await this.#fetch(`${this.baseUrl}${path}`, {
@@ -1424,7 +1853,7 @@ export class Image2PPTClient {
       // Without this the wait for the answer is charged twice — once to the
       // request, then again to the body — and a deck the service took a while to
       // start sending is cut off while it is arriving perfectly normally.
-      watchdog.kick();
+      watchdog.answered();
       this.#warnIfDeprecated(res);
       return await options.consume(res, watchdog);
     } finally {
@@ -1606,12 +2035,12 @@ export class Image2PPTClient {
 function checkPrepared(files: PreparedFile[], pages: string | undefined): void {
   // After image preparation, because these are the exact bytes that will be
   // transmitted, not the potentially much larger source files.
-  for (const file of files) checkFileSize(file.path, file.size);
+  for (const file of files) checkFileSize(file.path, file.size, !file.isImage);
   checkSubmission(
     files.reduce((total, file) => total + file.size, 0),
     files.filter((file) => file.isImage).length,
     // A PDF's real page count is only known server-side; counting it as at least 1
-    // is what stops "50 images + a PDF" from being sent as a submission that is
+    // is what stops "100 images + a PDF" from being sent as a submission that is
     // certain to come back over the page limit.
     files.filter((file) => !file.isImage).length,
     pages,

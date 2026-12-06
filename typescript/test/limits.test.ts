@@ -11,7 +11,9 @@ import {
   BATCH_TARGET_BYTES,
   InvalidFileError,
   MAX_FILE_BYTES,
+  MAX_IMAGE_FILE_BYTES,
   MAX_PAGES_PER_JOB,
+  MAX_PDF_FILE_BYTES,
   MAX_UPLOAD_BYTES,
   TooManySlidesError,
   type UploadItem,
@@ -33,31 +35,62 @@ const names = (batches: UploadItem[][]): string[][] =>
 // --------------------------------------------------------------------------- //
 // checkFileSize — a property of the file, not of the request
 //
-// The per-file cap is STRICTER than the request cap (35MB vs 90MB), so a file can
-// sit comfortably inside a request and still be rejected by the server every time.
+// Images and PDFs have different caps. The image cap is STRICTER than the request
+// cap (35MB vs 200MB), so an image can sit comfortably inside a request and still be
+// rejected by the server every time. A PDF may be as large as a whole request.
 // --------------------------------------------------------------------------- //
 describe("checkFileSize", () => {
-  it("accepts a file sitting exactly on the per-file cap", () => {
-    expect(() => checkFileSize("ok.pdf", MAX_FILE_BYTES)).not.toThrow();
+  it("pins the published numbers", () => {
+    expect(MAX_IMAGE_FILE_BYTES).toBe(35 * 1024 * 1024);
+    expect(MAX_PDF_FILE_BYTES).toBe(200 * 1024 * 1024);
+    expect(MAX_UPLOAD_BYTES).toBe(200 * 1024 * 1024);
+    expect(MAX_PAGES_PER_JOB).toBe(100);
+    expect(MAX_FILE_BYTES).toBe(MAX_IMAGE_FILE_BYTES); // the old name, for images
   });
 
-  it("refuses a file one byte over, naming it", () => {
-    expect(() => checkFileSize("big.pdf", MAX_FILE_BYTES + 1)).toThrow(InvalidFileError);
+  it("accepts an image sitting exactly on its cap", () => {
+    expect(() => checkFileSize("ok.png", MAX_IMAGE_FILE_BYTES, false)).not.toThrow();
+  });
+
+  it("refuses an image one byte over, naming it", () => {
+    expect(() => checkFileSize("big.png", MAX_IMAGE_FILE_BYTES + 1, false)).toThrow(
+      InvalidFileError,
+    );
     try {
-      checkFileSize("big.pdf", MAX_FILE_BYTES + 1);
+      checkFileSize("big.png", MAX_IMAGE_FILE_BYTES + 1, false);
     } catch (err) {
       expect((err as InvalidFileError).code).toBe("INVALID_FILE");
-      expect((err as Error).message).toContain("big.pdf");
+      expect((err as Error).message).toContain("big.png");
     }
   });
 
-  it("is stricter than the request cap", () => {
-    // Guards the reason this check exists: without it, a file between the two
+  it("holds a PDF to its own larger cap", () => {
+    expect(() => checkFileSize("doc.pdf", 40 * 1024 * 1024, true)).not.toThrow();
+    expect(() => checkFileSize("doc.pdf", MAX_PDF_FILE_BYTES, true)).not.toThrow();
+    try {
+      checkFileSize("doc.pdf", MAX_PDF_FILE_BYTES + 1, true);
+      throw new Error("not refused");
+    } catch (err) {
+      expect(err).toBeInstanceOf(InvalidFileError);
+      expect((err as InvalidFileError).code).toBe("INVALID_FILE");
+      expect((err as Error).message).toContain("doc.pdf");
+    }
+  });
+
+  it("lets the extension decide when isPdf is left out", () => {
+    // The two-argument call keeps working, and judges a .pdf as a PDF.
+    expect(() => checkFileSize("doc.PDF", 40 * 1024 * 1024)).not.toThrow();
+    expect(() => checkFileSize("photo.png", 40 * 1024 * 1024)).toThrow(InvalidFileError);
+  });
+
+  it("holds images to a cap stricter than the request cap", () => {
+    // Guards the reason this check exists: without it, an image between the two
     // caps looks submittable to the batch planner and never is.
-    expect(MAX_FILE_BYTES).toBeLessThan(MAX_UPLOAD_BYTES);
-    const between = Math.floor((MAX_FILE_BYTES + MAX_UPLOAD_BYTES) / 2);
+    expect(MAX_IMAGE_FILE_BYTES).toBeLessThan(MAX_UPLOAD_BYTES);
+    const between = Math.floor((MAX_IMAGE_FILE_BYTES + MAX_UPLOAD_BYTES) / 2);
     expect(() => checkSubmission(between, 1)).not.toThrow(); // request cap is happy
-    expect(() => checkFileSize("between.pdf", between)).toThrow(InvalidFileError);
+    expect(() => checkFileSize("between.png", between, false)).toThrow(InvalidFileError);
+    expect(() => checkFileSize("between.pdf", between, true)).not.toThrow();
   });
 
   it("is never stricter than the documented cap", () => {
@@ -100,49 +133,62 @@ describe("planBatches size splitting", () => {
     expect(planBatches([])).toEqual([]);
   });
 
-  it("refuses a single oversized file — no split can help", () => {
-    // The planner applies the per-file cap, so it stops at 35MB not 90MB.
-    expect(() => planBatches([img("huge.png", MAX_FILE_BYTES + 1)])).toThrow(
+  it("refuses a single oversized image — no split can help", () => {
+    // The planner applies the image cap, so it stops at 35MB not 200MB.
+    expect(() => planBatches([img("huge.png", MAX_IMAGE_FILE_BYTES + 1)])).toThrow(
       InvalidFileError,
     );
     try {
-      planBatches([img("huge.png", MAX_FILE_BYTES + 1)]);
+      planBatches([img("huge.png", MAX_IMAGE_FILE_BYTES + 1)]);
     } catch (err) {
       expect((err as InvalidFileError).code).toBe("INVALID_FILE");
       expect((err as Error).message).toContain("huge.png");
     }
   });
 
-  it("refuses a file between the two caps", () => {
+  it("refuses an image between the two caps", () => {
     // The regression this guards: it fits the request cap, so the planner used to
     // build a batch for it that the server would reject every single time.
-    const between = Math.floor((MAX_FILE_BYTES + MAX_UPLOAD_BYTES) / 2);
-    expect(() => planBatches([img("doomed.pdf", between)])).toThrow(InvalidFileError);
+    const between = Math.floor((MAX_IMAGE_FILE_BYTES + BATCH_TARGET_BYTES) / 2);
+    expect(() => planBatches([img("doomed.png", between)])).toThrow(InvalidFileError);
   });
 
-  // Thirds, not halves: half the 80MB batch target is over the 35MB per-file cap.
-  const third = Math.floor(BATCH_TARGET_BYTES / 3);
-  const rest = BATCH_TARGET_BYTES - 2 * third;
+  it("holds a PDF to the PDF cap", () => {
+    // A PDF the size of a whole request is planned, alone; one byte more is not.
+    expect(names(planBatches([pdf("full.pdf", MAX_PDF_FILE_BYTES)]))).toEqual([["full.pdf"]]);
+    expect(() => planBatches([pdf("over.pdf", MAX_PDF_FILE_BYTES + 1)])).toThrow(
+      InvalidFileError,
+    );
+  });
+
+  it("scaled the batch target with the request cap", () => {
+    // 180MB under 200MB: the same margin the planner had under the old caps.
+    expect(BATCH_TARGET_BYTES).toBe(180 * 1024 * 1024);
+  });
+
+  // Sixths: the largest image (35MB) is under a sixth of the 180MB batch target.
+  const sixth = Math.floor(BATCH_TARGET_BYTES / 6);
+  const rest = BATCH_TARGET_BYTES - 5 * sixth;
+  const five = (): UploadItem[] => [0, 1, 2, 3, 4].map((i) => img(`f${i}`, sixth));
 
   it("keeps a batch filled exactly to the target as one batch", () => {
-    const batches = planBatches([img("a", third), img("b", third), img("c", rest)]);
-    expect(names(batches)).toEqual([["a", "b", "c"]]);
+    const batches = planBatches([...five(), img("last", rest)]);
+    expect(batches).toHaveLength(1);
   });
 
   it("starts a second batch one byte past the target", () => {
-    const batches = planBatches([img("a", third), img("b", third), img("c", rest + 1)]);
-    expect(names(batches)).toEqual([["a", "b"], ["c"]]);
+    const batches = planBatches([...five(), img("last", rest + 1)]);
+    expect(batches.map((b) => b.length)).toEqual([5, 1]);
+    expect(names(batches)[1]).toEqual(["last"]);
   });
 
-  it("splits max-size files by the batch target", () => {
-    // The largest legal file is 35MB: two fit the 80MB batch target, a third would
-    // blow it and must go to a new batch — none is refused.
-    const batches = planBatches([
-      img("a", MAX_FILE_BYTES),
-      img("b", MAX_FILE_BYTES),
-      img("c", MAX_FILE_BYTES),
-    ]);
-    expect(names(batches)).toEqual([["a", "b"], ["c"]]);
+  it("splits max-size images by the batch target", () => {
+    // The largest legal image is 35MB: five fit the 180MB batch target, a sixth
+    // would blow it and must go to a new batch — none is refused.
+    const batches = planBatches(
+      [0, 1, 2, 3, 4, 5].map((i) => img(`f${i}`, MAX_IMAGE_FILE_BYTES)),
+    );
+    expect(batches.map((b) => b.length)).toEqual([5, 1]);
   });
 });
 
@@ -198,7 +244,7 @@ describe("planBatches PDFs and ordering", () => {
 // --------------------------------------------------------------------------- //
 describe("formatBytes", () => {
   it("does not round a small overage down to zero", () => {
-    // Otherwise the error reads "90.0MB, over the 90.0MB limit (0.0MB too much)" —
+    // Otherwise the error reads "200.0MB, over the 200.0MB limit (0.0MB too much)" —
     // self-contradictory, and it looks like the check itself is broken. That is
     // exactly how it printed against the real server.
     expect(formatBytes(1)).toBe("1B");
@@ -217,19 +263,20 @@ describe("formatBytes", () => {
 // --------------------------------------------------------------------------- //
 // PDFs in the page pre-check
 //
-// An image is exactly 1 page; a PDF is however many it holds, and the SDK does not
-// parse PDFs. Counting each PDF as *at least* 1 is a lower bound, but the lower
+// An image is exactly 1 page; a PDF is however many it holds, and the client does
+// not count a PDF's pages. Counting each PDF as *at least* 1 is a lower bound, but the lower
 // bound is what catches the combinations that can never succeed.
 // --------------------------------------------------------------------------- //
 describe("PDFs in the page pre-check", () => {
   it("refuses a full page of images plus one PDF", () => {
-    // The regression: 50 images passed the check, and the PDF made it 51+.
+    // The regression: a full job of images passed the check, and the PDF made it one
+    // page more.
     expect(() => checkSubmission(1, MAX_PAGES_PER_JOB, 1)).toThrow(TooManySlidesError);
     try {
       checkSubmission(1, MAX_PAGES_PER_JOB, 1);
     } catch (err) {
       expect((err as TooManySlidesError).code).toBe("TOO_MANY_SLIDES");
-      expect((err as Error).message).toContain("at least 51");
+      expect((err as Error).message).toContain(`at least ${MAX_PAGES_PER_JOB + 1}`);
     }
   });
 

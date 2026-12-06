@@ -12,6 +12,8 @@ npm install image2ppt
 
 Fully typed. Works from JavaScript or TypeScript, ESM or CommonJS interop.
 
+Optional: `npm install @hyzyla/pdfium@^2.1.13` adds a PDF renderer ([PDFium](https://pdfium.googlesource.com/pdfium/) compiled to WebAssembly — no native binary; MIT, with PDFium under BSD-3-Clause), used only for a PDF too large to upload as it is — see [Very large PDFs](#very-large-pdfs).
+
 ## Get an API key
 
 Sign in at [image2ppt.com](https://image2ppt.com), open **Developer / API** from the account menu, and create a key (looks like `i2p_live_xxxx`). It's shown in full **once** — save it. API access is available to accounts with credits.
@@ -154,8 +156,8 @@ run across the **whole submission in order** — an image is one page, a PDF is 
 count — so with a single PDF they are simply the PDF's own page numbers. Overlaps are
 merged, and the deck keeps the pages in ascending order.
 
-Only the selected pages are charged, and only they count towards the 50-page limit: a
-200-page PDF with `pages: "1-50"` is fine. The spelling is checked locally before
+Only the selected pages are charged, and only they count towards the 100-page limit: a
+300-page PDF with `pages: "1-100"` is fine. The spelling is checked locally before
 anything is uploaded (`InvalidPagesError`); a page past the end comes back
 `PagesOutOfRangeError`.
 
@@ -173,15 +175,15 @@ const job = await client.submitUrls(
 );
 ```
 
-Up to 50 links, converted in order into one deck, held to the same limits as uploads
-(35MB per file, 90MB together, 50 pages). File types are judged by content. Links must
+Up to 100 links, converted in order into one deck, held to the same limits as uploads
+(35MB per image, 200MB per PDF, 200MB together, 100 pages). File types are judged by content. Links must
 be `https` and resolve to public addresses; a link that is refused throws
 `InvalidUrlError`, a download that fails throws `UrlFetchFailedError` (worth retrying
 later — the other side may have been down), and for both `e.index` says which link,
 counting from 0.
 
-Downloading takes time, so `submitUrls` waits up to 180 seconds for an answer whatever
-the client's `timeoutMs`. One submission by URL per account can be in flight at a time;
+Downloading takes time (up to 120 seconds a link and 300 for the whole request), so
+`submitUrls` waits at least 900 seconds for an answer, whatever the client's `timeoutMs`. One submission by URL per account can be in flight at a time;
 another gets `RateLimitedError`.
 
 ## Get told when a job ends — `callbackUrl` and `verifyWebhook`
@@ -359,20 +361,43 @@ console.log(email, "credits:", credits);
 - **Async.** `submit` resolves with a job id immediately; conversion runs in the background. A single page typically takes ~2 minutes; 90% of jobs finish within 3.
 - **One job = one PPTX.** All files in a submission are merged into a single deck, in upload order.
 - **Billed per page.** 1 page = 1 credit, reserved at submit and settled on completion. If some pages fail but others succeed, the job still completes with the good pages and the failed pages' credits are refunded (`creditsRefunded`).
-- **Limits.** Each file ≤ 35MB; **the files in one request ≤ 90MB in total**; ≤ 50 pages per job (images count as 1, PDFs as their page count — or, with `pages`, the pages selected). All three are checked locally before upload — note the per-file limit is the *stricter* one, so a 40MB PDF is refused even though it fits a request. **The sizes counted are the ones that actually go on the wire**: image preparation happens first, then the final payload sizes drive pre-flight and batching. PDFs keep their on-disk size.
-- **The check is never stricter than the documented limit.** 90MB of file content is meant to be usable, so a submission sitting exactly on it goes through. Auto-batching is the one place that is deliberately conservative — it fills a batch only to 40MB, because starting one more batch costs nothing while refusing something the server would have accepted does not.
+- **Limits.** Each image ≤ 35MB, each PDF ≤ 200MB; **the files in one request ≤ 200MB in total**; ≤ 100 pages per job (images count as 1, PDFs as their page count — or, with `pages`, the pages selected). All of them are checked locally before upload. For an image the per-file limit is the *stricter* one: a 40MB image is refused even though it fits a request — but a 40MB PDF is fine, since a PDF may be as large as a whole request. **The sizes counted are the ones that actually go on the wire**: image preparation happens first, then the final payload sizes drive pre-flight and batching. PDFs keep their on-disk size. A PDF too large to send can be rendered into images first, if you install the optional renderer — see [Very large PDFs](#very-large-pdfs).
+- **The check is never stricter than the documented limit.** 200MB of file content is meant to be usable, so a submission sitting exactly on it goes through. Auto-batching is the one place that is deliberately conservative — it fills a batch only to 180MB, because starting one more batch costs nothing while refusing something the server would have accepted does not.
 - **Only the formats the API accepts.** `png`, `jpg`/`jpeg`, `webp`, `gif`, `pdf`. Anything else throws `InvalidFileError` locally — the batch calls check every file before submitting the first one, so an unsupported file at the end of the pile cannot leave you paying for the batches ahead of it.
-- **The local page check is a lower bound.** The client does not parse PDFs, so it counts each one as *at least* 1 page. That is enough to refuse combinations that can never work (50 images plus any PDF is already 51 pages), but a submission that passes locally can still come back `TOO_MANY_SLIDES` — a 30-page PDF counts as 1 here and 30 on the server. With `pages`, the check counts the pages selected instead, and a PDF longer than 50 pages is fine.
+- **The local page check is a lower bound.** The client does not parse PDFs, so it counts each one as *at least* 1 page. That is enough to refuse combinations that can never work (100 images plus any PDF is already 101 pages), but a submission that passes locally can still come back `TOO_MANY_SLIDES` — a 30-page PDF counts as 1 here and 30 on the server. With `pages`, the check counts the pages selected instead, and a PDF longer than 100 pages is fine.
 - **Going over the request limit is not a polite error.** Past that the connection is cut before the API can answer, so the caller sees a write timeout or a broken pipe instead of a status code. The client therefore checks locally *before* uploading and throws `InvalidFileError` (`code: "PAYLOAD_TOO_LARGE"`) without sending a byte.
-- **A submission whose outcome is unknown is resent, under the same `Idempotency-Key`.** A network error only tells you the exchange broke — not whether the request body arrived; the job may exist with credits already reserved and only the response lost. Because every attempt carries the same key, a resend of that case gets the existing job back rather than a second charge. So `submit()` resends after a dropped connection, an idle timeout or a 5xx (up to 2 more attempts, 1s and 2s apart), and waits out `IdempotencyKeyInProgressError` — an earlier attempt the service is still working on — for up to 10 attempts or 3 minutes. Any other error is thrown straight away. Whatever finally escapes carries `e.idempotencyKey`; see *Resubmitting safely*.
+- **A submission whose outcome is unknown is resent, under the same `Idempotency-Key`.** A network error only tells you the exchange broke — not whether the request body arrived; the job may exist with credits already reserved and only the response lost. Because every attempt carries the same key, a resend of that case gets the existing job back rather than a second charge. So `submit()` resends after a dropped connection, an idle timeout or a 5xx (up to 2 more attempts, 1s and 2s apart), and waits out `IdempotencyKeyInProgressError` — an earlier attempt the service is still working on — for up to 10 such answers or 900 seconds, whichever comes first — at least 100 seconds apart (longer if `Retry-After` asks for it), since every attempt sends the files again. The 2 resends after a connection error are counted separately, so one call sends its request at most 12 times. A `RateLimitedError` (429) to one of those resends is waited out the same way and under the same key, because the earlier attempt may already have created the job; if it still comes back 429 at the end, its message says so — resend with `e.idempotencyKey`, never without it. Neither of these waits is taken from `rateLimitMaxWaitMs`: they keep a resend from becoming a second job, so a budget meant for ordinary rate limits does not cut them short. A 429 to the first attempt is thrown straight away: when the call used a new key, nothing was created (resending a key you used before, that key's job may already exist). Any other error is thrown straight away. Whatever finally escapes carries `e.idempotencyKey`; see *Resubmitting safely*.
 - **Downloads are all-or-nothing.** `download()` writes to a temporary file next to the destination and renames it into place at the end, so a dropped connection cannot leave a truncated `.pptx` behind — or destroy a good deck already sitting at that path.
+- **Downloads from mainland China may be redirected.** The service can answer `download()` with a redirect to a temporary Hong Kong download URL; the client follows it automatically. Nothing to change in your code.
 - **Every request identifies the client** with a `User-Agent` of `image2ppt-node/<version>`. The service uses this to tell SDK versions apart — it is not part of authentication and never changes a request's outcome.
 - **A deprecated SDK version logs one warning.** If this version is below the lowest the service still supports, the response carries a `Deprecation` header and the client warns once (`console.warn`). Pass `warnOnDeprecated: false` to `Image2PPTClient` to silence it.
 - **Time units.** `pollIntervalMs` and `timeoutMs` are in **milliseconds** (idiomatic for Node's timers).
-- **The 60-second request timeout is idle time, not total time.** `timeoutMs` (default 60000) is how long one request may go with **no data moving in either direction** — it is not a cap on how long a request may take. A 40MB upload or a large PPTX download that keeps making progress runs as long as it needs to; only a transfer that actually stalls is given up on, as `APITimeoutError`. A request that never gets a response at all is covered by the same clock. This matches the Python client's read timeout, so the two SDKs behave the same way on a slow link.
+- **The 60-second request timeout is idle time, not total time.** `timeoutMs` (default 60000) is how long one request may go with **no data moving in either direction** — it is not a cap on how long a request may take. A 40MB upload or a large PPTX download that keeps making progress runs as long as it needs to; only a transfer that actually stalls is given up on, as `APITimeoutError`. A request that never gets a response at all is covered by the same clock. The one exception is a submission waiting for its answer: once the whole request has been sent, the service may take a while before it answers — it downloads every link of a `submitUrls` call first, and the answer to a large upload can take minutes too — so that wait gets at least 900 seconds, whatever `timeoutMs` is. Sending the body is not part of it: a 200MB upload over a slow link may take half an hour and is fine as long as it keeps moving, and one that stalls is still given up on after `timeoutMs`. This matches the Python client, so the two SDKs behave the same way on a slow link.
 - **Every failure of the request is an `Image2PPTError`.** A refused connection, a reset mid-download, a 2xx that comes back as a proxy's HTML login page, a job body missing its own id — all of them arrive as an SDK error with the original kept on `.cause`, never as a raw `TypeError: fetch failed` or `SyntaxError`. **Your own filesystem is the exception, deliberately:** if `download` cannot write where you asked it to, you get the operating system's error — `ENOSPC`, `EACCES`, `ENOENT` — because that names the thing you have to go and fix, and no error of ours would say it better. The Python client draws the same line.
 
-> Both the Node and Python SDKs pre-compress images that need processing before upload. PNG/JPEG files already at most 2MiB with a longest edge at most 2000px upload byte-for-byte unchanged. Other PNG/JPEG files, and all WebP/GIF files, may be resized, flattened onto white, and sent as full-colour (4:4:4) JPEG; PDFs are never compressed or decoded and are streamed unchanged.
+> Both the Node and Python SDKs pre-compress images that need processing before upload. PNG/JPEG files already at most 2MiB with a longest edge at most 2000px upload byte-for-byte unchanged. Other PNG/JPEG files, and all WebP/GIF files, may be resized, flattened onto white, and sent as full-colour (4:4:4) JPEG; PDFs are never compressed or decoded and are streamed unchanged — unless one is too large to send and the optional renderer is installed; see below.
+
+## Very large PDFs
+
+A PDF may be up to 200MB, and the files in one request up to 200MB together. Most PDFs are nowhere near that — exported slides and documents are vector, and small. Scans and image-heavy PDFs can be larger. For those, install the optional renderer:
+
+```bash
+npm install @hyzyla/pdfium@^2.1.13
+```
+
+It is PDFium compiled to WebAssembly, so there is no native binary to match to your platform. Version 2 runs on every Node version this SDK supports; that is the version this SDK is tested with and the only one its optional peer range accepts. It is an optional peer dependency: nothing installs it unless you do, and the SDK loads it only when a PDF actually needs rendering.
+
+With it, a submission that would not fit — a PDF over 200MB, or files adding up to more than 200MB — is not refused. Instead the client renders PDF pages into images itself, at 2000px on the long edge, prepares them like any other image, and sends those:
+
+- **Only when needed.** A submission that fits is sent exactly as it is, and a PDF is never rendered just because the renderer is there — page images of an ordinary PDF are much *larger* than the PDF.
+- **Largest first, and only as many as it takes.** PDFs are rendered in order of size, biggest first, until the submission fits; the rest go as PDFs.
+- **Pages are counted first.** Every PDF's pages are counted before anything is rendered, so a submission with too many pages is refused straight away (`TooManySlidesError`), not after minutes of rendering.
+- **`pages` is applied on the client.** Files with nothing selected are not uploaded, only the selected pages of a rendered PDF are rendered, and when that changes the page numbering, the `pages` sent is renumbered to match what is uploaded (and left out when everything uploaded is selected) — the same pages are converted and charged either way.
+- **`submitAll()` / `convertAll()`** render a PDF over 200MB the same way; its pages are then batched like any other images.
+- Rendered pages are named after their PDF: page 3 of `report.pdf` is sent as `report-page-3.png` (or `.jpg`, if preparation turned it into a JPEG).
+- The renderer reads a PDF into memory whole — to count its pages, and again to render it — one PDF at a time, so a 300MB PDF needs a few hundred MB of memory while it is being read.
+
+Without the renderer, nothing changes: such a submission is refused locally with `InvalidFileError`, and the message says the renderer would have helped. A PDF that cannot be read throws `InvalidFileError` with `code: "INVALID_PDF"`. The Python SDK does the same with its own optional renderer, and both reach the same verdict on the same files.
 
 ## More files than one request can hold
 
@@ -383,11 +408,11 @@ const files = await client.convertAll(imagePaths, "decks/");
 console.log(files); // ['decks/part-01.pptx', 'decks/part-02.pptx']
 ```
 
-Batches hold at most 80MB of file content and at most 50 images; every PDF goes in a batch of its own, because the client does not parse PDFs and only the server knows their page count. `submitAll()` does the same splitting and hands back the jobs if you want to drive polling yourself. To see the plan without uploading anything, use `planBatches()`.
+Batches hold at most 180MB of file content and at most 100 images; every PDF goes in a batch of its own, because the client does not count a PDF's pages and only the server knows them. A PDF over its 200MB limit is rendered into page images when the [optional renderer](#very-large-pdfs) is installed, and those pages are batched like any other images; without it, it is refused before anything is submitted. `submitAll()` does the same splitting and hands back the jobs if you want to drive polling yourself. To see the plan without uploading anything, use `planBatches()`.
 
 Both take `callbackUrl` — each batch's job calls it. They do not take `pages` or `idempotencyKey` (passing either throws a `TypeError`): page numbers run across one submission and a key names one job, so neither can span several batches. Each batch gets its own key, kept across that batch's retries.
 
-**Rate limits are waited out, not thrown.** A pile big enough to need batching will hit the account's per-minute page quota (and its cap on concurrently active jobs). Both arrive as a `429` with a `Retry-After`; both are handled the same way — sleep that long, retry the same batch. Retrying a 429 is free: the server is saying it did *not* take the submission, so nothing was created and nothing was charged. Total waiting is capped by `rateLimitMaxWaitMs` (default 30 min) — and **only waiting counts against it**, not the time the uploads themselves take, so a slow link cannot quietly turn the cap into "do not wait at all". A single batch is also retried at most 10 times, whatever the budget says: every retry re-uploads the whole batch, and a service still refusing after ten tries will not be talked round by more of them.
+**Rate limits are waited out, not thrown.** A pile big enough to need batching will hit the account's per-minute page quota (and its cap on concurrently active jobs). Both arrive as a `429` with a `Retry-After`; both are handled the same way — sleep that long, retry the same batch. Retrying a 429 under the same key is free: each batch gets a new key, so a 429 to its first attempt means nothing was created and nothing was charged, and a 429 to a resend (the earlier attempt may have created the job) is resent under the same key, so the service hands that job back instead of creating a second one. If that resend still ends in a 429, the call stops there rather than risk a second job: the error's message says to look for the job with `listJobs()` before sending those files again, and `e.batchPaths` lists the batch's files. Total waiting is capped by `rateLimitMaxWaitMs` (default 30 min) — and **only waiting counts against it**, not the time the uploads themselves take, so a slow link cannot quietly turn the cap into "do not wait at all". A single batch is also retried at most 10 times, whatever the budget says: every retry re-uploads the whole batch, and a service still refusing after ten tries will not be talked round by more of them.
 
 If a batch call does fail partway, **the jobs it already created come back on the error**:
 
@@ -409,7 +434,7 @@ try {
 
 Per account (all keys share the budget): ≤ 10 concurrent jobs, ≤ 60 pages/minute submitted. Over the limit returns `429` with a `Retry-After` hint. **Only submissions are rate limited — polling job status is not.**
 
-`submitAll()` / `convertAll()` wait these out for you: a pile big enough to need batching is a pile big enough to hit the quota, so a 429 mid-pile is the normal path, not an error. `submit()`, `submitUrls()` and `convert()` do not, so catch `RateLimitedError` and honor `retryAfter` (seconds) yourself — resending with the same key keeps it safe:
+`submitAll()` / `convertAll()` wait these out for you: a pile big enough to need batching is a pile big enough to hit the quota, so a 429 mid-pile is the normal path, not an error. `submit()`, `submitUrls()` and `convert()` do not wait out a 429 to their first attempt, so catch `RateLimitedError` and honor `retryAfter` (seconds) yourself — resending with the same key keeps it safe (and is required when the message says an earlier attempt may have created the job):
 
 ```ts
 import { RateLimitedError } from "image2ppt";
@@ -443,7 +468,7 @@ Every `Image2PPTError` also carries **`isTransient`** — whether **repeating th
 | `MalformedUploadError` | 400 | `MALFORMED_UPLOAD` — the body was not valid `multipart/form-data`; **resending identical bytes will not help** |
 | `NoFilesError` | 400 | `NO_FILES` — no files reached the server |
 | `InvalidAspectRatioError` | 400 | `INVALID_ASPECT_RATIO` — the message lists every accepted value; see [Aspect ratio](https://image2ppt.com/en/docs/api#aspect-ratio) |
-| `TooManySlidesError` | 400 | `TOO_MANY_SLIDES` — also for more than 50 pages selected |
+| `TooManySlidesError` | 400 | `TOO_MANY_SLIDES` — also for more than 100 pages selected |
 | `InvalidPagesError` | 400 | `INVALID_PAGES` — `pages` is misspelled (also checked locally) |
 | `PagesOutOfRangeError` | 400 | `PAGES_OUT_OF_RANGE` — page 0, or past the end; subclasses `InvalidPagesError` |
 | `InvalidCallbackUrlError` | 400 | `INVALID_CALLBACK_URL` — not `https`, has credentials, over 2048 characters, or not a public address |
@@ -453,7 +478,7 @@ Every `Image2PPTError` also carries **`isTransient`** — whether **repeating th
 | `InvalidUrlError` | 400 | `INVALID_URL` — a link was refused before downloading (`e.index` says which) |
 | `UrlFetchFailedError` | 400 | `URL_FETCH_FAILED` — downloading a link failed; may be temporary (`e.index` says which) |
 | `InvalidNameError` | 400 | `INVALID_NAME` — invalid task name |
-| `InvalidParameterError` | 400 | `INVALID_PARAMETER`, `INVALID_JSON` — e.g. more than 50 `urls`, or a bad `listJobs` argument |
+| `InvalidParameterError` | 400 | `INVALID_PARAMETER`, `INVALID_JSON` — e.g. more than 100 `urls`, or a bad `listJobs` argument |
 | `PageRateExceededError` | 400 | `PAGE_RATE_EXCEEDED` — this one submission has more pages than a minute's quota, so waiting will not help; split it |
 | `InsufficientCreditsError` | 402 | `INSUFFICIENT_CREDITS` |
 | `RateLimitedError` | 429 | `RATE_LIMITED` (has `retryAfter`) |

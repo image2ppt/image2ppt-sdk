@@ -55,7 +55,9 @@ export type { ErrorInit } from "./errors.js";
 export {
   BATCH_TARGET_BYTES,
   MAX_FILE_BYTES,
+  MAX_IMAGE_FILE_BYTES,
   MAX_PAGES_PER_JOB,
+  MAX_PDF_FILE_BYTES,
   MAX_UPLOAD_BYTES,
   checkFileSize,
   checkPageSelection,

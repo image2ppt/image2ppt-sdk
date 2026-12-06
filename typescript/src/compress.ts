@@ -43,6 +43,20 @@ async function loadSharp(): Promise<SharpFactory> {
 }
 
 /**
+ * Encode raw RGBA pixels as a lossless RGB PNG (alpha dropped). Used for a rendered
+ * PDF page, which then goes through `compressImageForUpload` like any other image.
+ */
+export async function rgbaToPng(data: Uint8Array, width: number, height: number): Promise<Buffer> {
+  const sharp = await loadSharp();
+  return sharp(Buffer.from(data.buffer, data.byteOffset, data.byteLength), {
+    raw: { width, height, channels: 4 },
+  })
+    .removeAlpha()
+    .png()
+    .toBuffer();
+}
+
+/**
  * Match the Python SDK's image-upload preparation rules.
  *
  * PNG/JPEG images already within both byte and dimension budgets stay byte-for-byte

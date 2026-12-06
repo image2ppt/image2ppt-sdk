@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "image2ppt"
-version = "0.8.0"
+version = "0.9.0"
 description = "Official Python client for the image2ppt API — convert images and PDFs into editable PowerPoint (.pptx)."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -49,13 +49,22 @@ Documentation = "https://image2ppt.com/en/docs/api"
 Repository = "https://github.com/image2ppt/image2ppt-sdk"
 Issues = "https://github.com/image2ppt/image2ppt-sdk/issues"
 
+# Optional: renders a PDF too large to upload into page images on the client. Without
+# it the client refuses such a PDF locally, as it always has.
+[project.optional-dependencies]
+pdf = [
+    "pypdfium2>=5",
+]
+
 # A dependency group, not an optional extra: `uv sync` installs it by default, so
 # `uv sync && uv run pytest` works verbatim. As an extra it was NOT installed by a
 # plain `uv sync`, which silently uninstalled pytest and broke the documented test
 # command. It is also not something a user of the published package should be able
 # to `pip install image2ppt[dev]`.
 [dependency-groups]
-dev = ["pytest>=7"]
+# pypdfium2 is here as well as in the `pdf` extra so the tests can exercise the
+# renderer after a plain `uv sync`; the tests that need it to be absent hide it.
+dev = ["pytest>=7", "pypdfium2>=5"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/image2ppt"]

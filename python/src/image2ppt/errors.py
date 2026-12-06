@@ -148,8 +148,9 @@ class AuthenticationError(Image2PPTError):
 class InvalidFileError(Image2PPTError):
     """A file was rejected (400), or the request carried too much file content.
 
-    Raised for an unsupported format, a single file over the 35MB per-file limit,
-    or a request whose files add up to more than the 90MB per-request limit
+    Raised for an unsupported format, a single file over its per-file limit (35MB
+    for an image, 200MB for a PDF), or a request whose files add up to more than
+    the 200MB per-request limit
     (413 ``PAYLOAD_TOO_LARGE``). The client raises the ``PAYLOAD_TOO_LARGE`` case
     locally, before uploading anything.
     """
@@ -205,7 +206,7 @@ class PageRateExceededError(Image2PPTError):
 
 
 class TooManySlidesError(Image2PPTError):
-    """The submission exceeds the 50-page-per-job limit (400 TOO_MANY_SLIDES)."""
+    """The submission exceeds the 100-page-per-job limit (400 TOO_MANY_SLIDES)."""
 
 
 class InsufficientCreditsError(Image2PPTError):
@@ -222,6 +223,18 @@ class RateLimitedError(Image2PPTError):
     concurrently active jobs — and both are handled the same way: wait, then try
     the same submission again. ``submit_all`` / ``convert_all`` do that for you;
     if one of them gives up, ``submitted_jobs`` holds the jobs already created.
+
+    Out of a submit call it carries ``idempotency_key``; resend under that key. A
+    429 to a first attempt means nothing was created when the call used a new
+    idempotency key (resending a key you used before, its job may already exist).
+    A 429 to a resend may follow an earlier attempt that did create the job — the
+    client waits those out itself, and if it gives up, the message says so;
+    resending without the key could then create and charge for a second job.
+
+    Out of ``submit_all`` / ``convert_all`` such an error also carries
+    ``batch_paths``: the files of the batch whose job may exist. Look for that job
+    with ``list_jobs()`` before sending those files again; ``batch_paths`` is
+    ``None`` on every other 429.
     """
 
     def __init__(
@@ -234,6 +247,7 @@ class RateLimitedError(Image2PPTError):
     ) -> None:
         super().__init__(message, status_code=status_code, code=code)
         self.retry_after = retry_after
+        self.batch_paths: Optional[List[str]] = None
 
     @property
     def is_transient(self) -> bool:
@@ -322,7 +336,7 @@ class InvalidParameterError(Image2PPTError):
     """A request parameter has the wrong type or value (400 ``INVALID_PARAMETER``, or
     ``INVALID_JSON`` for a body that is not a JSON object).
 
-    Raised for more than 50 ``urls``, and by ``list_jobs`` for a bad ``limit``,
+    Raised for more than 100 ``urls``, and by ``list_jobs`` for a bad ``limit``,
     ``cursor``, ``created_from`` or ``created_to`` — the ``message`` says which.
     """
 

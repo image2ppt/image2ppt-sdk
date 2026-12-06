@@ -291,6 +291,41 @@ describe("submitting over a real socket", () => {
     expect(bytesIn).toBeGreaterThan(8_000_000);
   }, 120_000);
 
+  it("waits past the idle budget for a submission's answer once the body is in", async () => {
+    // The service may work for minutes between the last byte of a submission and
+    // its answer, with nothing moving on the connection. That wait has its own,
+    // longer budget; the idle budget is for the transfer itself. Mirrors the Python
+    // test of the same name.
+    const idleBudgetMs = 500;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    let attempts = 0;
+    server = createServer((req, res) => {
+      attempts += 1;
+      req.resume();
+      req.on("end", () => {
+        setTimeout(() => {
+          res.writeHead(201, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jobId: "job-late", status: "pending" }));
+        }, 3 * idleBudgetMs);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const pdf = join(dir, "doc.pdf");
+    await writeFile(pdf, Buffer.alloc(200_000, 7));
+
+    const started = Date.now();
+    const job = await new Image2PPTClient({
+      apiKey: "i2p_live_test",
+      baseUrl,
+      timeoutMs: idleBudgetMs,
+    }).submit([pdf]);
+
+    expect(job.jobId).toBe("job-late");
+    expect(attempts).toBe(1);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3 * idleBudgetMs);
+  }, 30_000);
+
   it("gives the body its own idle budget once the response headers arrive", async () => {
     // The response headers arriving *is* data moving: the service just answered. If
     // that does not restart the clock, the whole time spent waiting for the answer

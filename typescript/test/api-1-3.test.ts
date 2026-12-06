@@ -177,13 +177,19 @@ describe("pages", () => {
   });
 
   it("bounds the selected pages, not the files", () => {
-    checkSubmission(1, 60, 0, "1-10");
-    checkSubmission(1, 0, 1, "40-60");
+    // 120 images would be refused whole; 10 of them selected is a 10-page job.
+    checkSubmission(1, 120, 0, "1-10");
+    // A PDF may itself run past 100 pages; 21 selected is fine.
+    checkSubmission(1, 0, 1, "140-160");
   });
 
-  it("refuses more than fifty selected pages locally", () => {
-    expect(() => checkSubmission(1, 0, 1, "1-51")).toThrow(TooManySlidesError);
-    expect(() => checkPageSelection("1-60")).toThrow(TooManySlidesError);
+  it("refuses more selected pages than the limit locally", () => {
+    expect(() => checkSubmission(1, 0, 1, `1-${MAX_PAGES_PER_JOB + 1}`)).toThrow(
+      TooManySlidesError,
+    );
+    expect(() => checkPageSelection("1-120")).toThrow(TooManySlidesError);
+    // Exactly the limit selected is fine.
+    checkSubmission(1, 0, 1, `1-${MAX_PAGES_PER_JOB}`);
   });
 
   it("knows a page past the end when there are only images", () => {
@@ -383,15 +389,23 @@ describe("submitUrls", () => {
     const c = client(f);
     expect(await rejection(c.submitUrls([]))).toBeInstanceOf(Error);
     expect(
-      await rejection(c.submitUrls(Array(51).fill("https://example.com/x"))),
+      await rejection(c.submitUrls(Array(101).fill("https://example.com/x"))),
     ).toBeInstanceOf(InvalidParameterError);
     expect(
       await rejection(c.submitUrls("https://example.com/x" as unknown as string[])),
     ).toBeInstanceOf(TypeError);
     expect(
-      await rejection(c.submitUrls(["https://example.com/x"], { pages: "1-51" })),
+      await rejection(c.submitUrls(["https://example.com/x"], { pages: "1-101" })),
     ).toBeInstanceOf(TooManySlidesError);
     expect(f.calls).toHaveLength(0);
+  });
+
+  it("takes up to 100 links", async () => {
+    const f = fetchScript(created());
+    const urls = Array.from({ length: 100 }, (_, i) => `https://example.com/${i}`);
+    await client(f).submitUrls(urls);
+    const body = JSON.parse(Buffer.from(f.calls[0]!.init.body as Uint8Array).toString("utf8"));
+    expect(body.urls).toHaveLength(100);
   });
 
   it("says which link failed", async () => {

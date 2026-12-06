@@ -17,6 +17,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import sharp from "sharp";
 import { withoutSleeping } from "./helpers.js";
 
+// These tests are about the client without the optional PDF renderer: as if
+// `@hyzyla/pdfium` were not installed. With it, see pdf-fallback.test.ts.
+vi.mock("@hyzyla/pdfium", () => {
+  throw new Error("Cannot find package '@hyzyla/pdfium'");
+});
+
 import {
   APIConnectionError,
   APITimeoutError,
@@ -36,8 +42,9 @@ import {
   JobNotFoundError,
   MalformedResponseError,
   MalformedUploadError,
-  MAX_FILE_BYTES,
+  MAX_IMAGE_FILE_BYTES,
   MAX_PAGES_PER_JOB,
+  MAX_PDF_FILE_BYTES,
   MAX_UPLOAD_BYTES,
   NoFilesError,
   NotReadyError,
@@ -50,6 +57,7 @@ import {
   VERSION,
 } from "../src/index.js";
 import { UPLOAD_QUALITY_LADDER, UPLOAD_TARGET_BYTES } from "../src/compress.js";
+import { SUBMIT_ANSWER_MIN_TIMEOUT_MS } from "../src/client.js";
 
 function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -273,7 +281,7 @@ function streamingFetch(chunks: Array<string | null>, gapMs: number): RecordingF
  * the client keeps offering the body and nothing accepts it, which is what a
  * wedged upload looks like from this end.
  */
-function uploadingFetch(gapMs: number, stallAfter = Infinity): RecordingFetch {
+function uploadingFetch(gapMs: number, stallAfter = Infinity, answerAfterMs = 0): RecordingFetch {
   const impl: RecordingFetch = fetchScript(async () => {
     const signal = liveSignal(impl);
     const reader = (
@@ -282,7 +290,11 @@ function uploadingFetch(gapMs: number, stallAfter = Infinity): RecordingFetch {
     for (let taken = 0; taken < stallAfter; taken += 1) {
       await sleepOrAbort(gapMs, signal);
       const { done } = await reader.read();
-      if (done) return json(201, { jobId: "job_slow", status: "pending" });
+      if (done) {
+        // The whole body is in; the service takes its time before answering.
+        await sleepOrAbort(answerAfterMs, signal);
+        return json(201, { jobId: "job_slow", status: "pending" });
+      }
     }
     return rejectOnAbort(signal) as Promise<Response>;
   });
@@ -965,20 +977,25 @@ describe("client-side image preparation", () => {
   });
 
   it("runs pre-flight and batch planning from compressed image sizes", async () => {
-    const files = [await flatPng("one.png", 4000, 4000), await flatPng("two.png", 4000, 4000)];
-    expect((await stat(files[0]!)).size + (await stat(files[1]!)).size).toBeGreaterThan(
-      MAX_UPLOAD_BYTES,
-    );
+    // Each source is over the image cap and together they are over the request cap;
+    // compressed, they are a few KB each.
+    const names = ["one", "two", "three", "four", "five"];
+    const files: string[] = [];
+    for (const name of names) files.push(await flatPng(`${name}.png`, 4000, 4000));
+    const sizes = await Promise.all(files.map(async (file) => (await stat(file)).size));
+    expect(Math.min(...sizes)).toBeGreaterThan(MAX_IMAGE_FILE_BYTES);
+    expect(sizes.reduce((a, b) => a + b, 0)).toBeGreaterThan(MAX_UPLOAD_BYTES);
+    const sent = names.map((name) => `${name}.jpg`);
     const direct = fetchSequence(json(201, { jobId: "direct", status: "pending" }));
     await client(direct).submit(files);
-    expect(await postedFilenames(direct)).toEqual([["one.jpg", "two.jpg"]]);
+    expect(await postedFilenames(direct)).toEqual([sent]);
 
     const batched = fetchSequence(json(201, { jobId: "batched", status: "pending" }));
 
     const jobs = await client(batched).submitAll(files);
 
     expect(jobs).toHaveLength(1);
-    expect(await postedFilenames(batched)).toEqual([["one.jpg", "two.jpg"]]);
+    expect(await postedFilenames(batched)).toEqual([sent]);
   });
 
   it("streams PDF bytes unchanged instead of preparing an in-memory image payload", async () => {
@@ -1145,10 +1162,13 @@ describe("Job", () => {
 // locally, having sent nothing. Every test here asserts on the recorded calls.
 // --------------------------------------------------------------------------- //
 
-/** A file of exactly `size` bytes, allocated sparsely (instant, no real I/O). */
+/**
+ * A file of exactly `size` bytes, allocated sparsely (instant, no real I/O). It
+ * starts with `%PDF-`, as a PDF over the image cap must, and the rest is zeros.
+ */
 async function sparseFile(name: string, size: number): Promise<string> {
   const path = join(dir, name);
-  await writeFile(path, "");
+  await writeFile(path, "%PDF-1.7\n");
   await truncate(path, size);
   return path;
 }
@@ -1163,8 +1183,8 @@ async function manyImages(count: number): Promise<string[]> {
 
 describe("upload size guard", () => {
   it("refuses an oversized batch without sending anything", async () => {
-    // Individually-legal files that add up past the request cap. (Thirds: half the
-    // cap is over the per-file cap.)
+    // Individually-legal files that add up past the request cap — and, with PDFs
+    // among them, the error says the optional renderer would have helped.
     const third = Math.floor(MAX_UPLOAD_BYTES / 3);
     const files = [
       await sparseFile("a.pdf", third),
@@ -1176,10 +1196,28 @@ describe("upload size guard", () => {
     });
 
     await expect(client(f).submit(files)).rejects.toBeInstanceOf(InvalidFileError);
-    await expect(client(f).submit(files)).rejects.toMatchObject({
-      code: "PAYLOAD_TOO_LARGE",
-    });
+    const err = await client(f).submit(files).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+    expect((err as Error).message).toContain("@hyzyla/pdfium");
     expect(f.calls).toHaveLength(0); // nothing went on the wire
+  });
+
+  it("takes exactly the request cap", async () => {
+    // The published 200MB is usable: files adding up to exactly it go out.
+    const half = Math.floor(MAX_UPLOAD_BYTES / 2);
+    const files = [
+      await sparseFile("a.pdf", half),
+      await sparseFile("b.pdf", MAX_UPLOAD_BYTES - half),
+    ];
+    const f = fetchScript(() => json(201, { jobId: "j", status: "pending" }));
+
+    await client(f).submit(files);
+
+    expect(f.calls).toHaveLength(1);
+    const headers = f.calls[0]!.init.headers as Record<string, string>;
+    expect(Number(headers["Content-Length"])).toBeGreaterThan(
+      MAX_UPLOAD_BYTES,
+    );
   });
 
   it("refuses too many pages without sending anything", async () => {
@@ -1364,7 +1402,8 @@ describe("submit resends under the same key", () => {
     const { result: job, delays } = await withoutSleeping(() => client(f).submit([file]));
 
     expect(job.jobId).toBe("j");
-    expect(delays).toEqual([2_000, 3_000]); // Retry-After, then half as long again
+    // Every attempt sends the files again, so waits are long: at least 100s each.
+    expect(delays).toEqual([100_000, 100_000]);
     expect(new Set(sentKeys(f)).size).toBe(1);
   });
 
@@ -1378,16 +1417,147 @@ describe("submit resends under the same key", () => {
       ),
     );
 
-    const { result: err } = await withoutSleeping(() =>
+    const { result: err, delays } = await withoutSleeping(() =>
       client(f).submit([file]).catch((e: unknown) => e),
     );
 
     expect(err).toBeInstanceOf(IdempotencyKeyInProgressError);
     expect(f.calls).toHaveLength(10);
+    // Nine waits between ten attempts, spanning the whole 900 seconds.
+    expect(delays).toEqual(Array(9).fill(100_000));
     const inProgress = err as IdempotencyKeyInProgressError;
     expect(inProgress.retryAfter).toBe(1);
     expect(inProgress.isTransient).toBe(true);
     expect(inProgress.idempotencyKey).toBe(sentKeys(f)[0]);
+  });
+
+  it("honours a longer Retry-After on in-progress, within 900 seconds", async () => {
+    const file = await tempFile();
+    const f = fetchScript(() =>
+      json(
+        409,
+        { error: { code: "IDEMPOTENCY_KEY_IN_PROGRESS", message: "busy" } },
+        { "Retry-After": "250" },
+      ),
+    );
+
+    const { result: err, delays } = await withoutSleeping(() =>
+      client(f).submit([file]).catch((e: unknown) => e),
+    );
+
+    expect(err).toBeInstanceOf(IdempotencyKeyInProgressError);
+    expect(delays).toEqual([250_000, 250_000, 250_000]); // a fourth would pass 900s
+    expect(f.calls).toHaveLength(4);
+  });
+
+  const rateLimited = (retryAfter = "5"): Response =>
+    json(
+      429,
+      { error: { code: "RATE_LIMITED", message: "rate limited" } },
+      { "Retry-After": retryAfter },
+    );
+
+  it("throws a 429 to the first attempt at once", async () => {
+    const file = await tempFile();
+    const f = fetchScript(() => rateLimited());
+
+    const { result: err, delays } = await withoutSleeping(() =>
+      client(f).submit([file], { idempotencyKey: "order-42" }).catch((e: unknown) => e),
+    );
+
+    expect(err).toBeInstanceOf(RateLimitedError);
+    expect(f.calls).toHaveLength(1);
+    expect(delays).toEqual([]);
+    expect((err as RateLimitedError).idempotencyKey).toBe("order-42");
+    expect((err as RateLimitedError).message).not.toContain("earlier attempt");
+  });
+
+  it("waits out a 429 to a resend under the same key", async () => {
+    const file = await tempFile();
+    const f = fetchScript((n) => {
+      if (n === 1) throw new TypeError("fetch failed");
+      if (n === 2) return rateLimited();
+      return json(201, { jobId: "j", status: "pending" }, { "Idempotent-Replayed": "true" });
+    });
+
+    const { result: job, delays } = await withoutSleeping(() => client(f).submit([file]));
+
+    expect(job.jobId).toBe("j");
+    expect(job.replayed).toBe(true);
+    expect(delays).toEqual([1_000, 100_000]);
+    expect(sentKeys(f)).toHaveLength(3);
+    expect(new Set(sentKeys(f)).size).toBe(1);
+  });
+
+  it("says a job may exist when a 429 to a resend never clears", async () => {
+    const file = await tempFile();
+    const f = fetchScript((n) => {
+      if (n === 1) throw new TypeError("fetch failed");
+      return rateLimited();
+    });
+
+    const { result: err, delays } = await withoutSleeping(() =>
+      client(f).submit([file], { idempotencyKey: "order-42" }).catch((e: unknown) => e),
+    );
+
+    expect(err).toBeInstanceOf(RateLimitedError);
+    const limited = err as RateLimitedError;
+    expect(limited.idempotencyKey).toBe("order-42");
+    expect(limited.message).toContain(
+      "earlier attempt of this call may already have created the job",
+    );
+    // One lost attempt, then ten 429s: the in-progress bounds, not more uploads.
+    expect(f.calls).toHaveLength(11);
+    expect(delays).toEqual([1_000, ...Array(9).fill(100_000)]);
+    expect(new Set(sentKeys(f))).toEqual(new Set(["order-42"]));
+  });
+
+  it("waits out a 429 to a resent submission by URL", async () => {
+    const f = fetchScript((n) => {
+      if (n === 1) throw new TypeError("fetch failed");
+      if (n === 2 || n === 3) return rateLimited();
+      return json(201, { jobId: "j", status: "pending" });
+    });
+
+    const { result: job, delays } = await withoutSleeping(() =>
+      client(f).submitUrls(["https://example.com/a.png"], { idempotencyKey: "order-7" }),
+    );
+
+    expect(job.jobId).toBe("j");
+    expect(delays).toEqual([1_000, 100_000, 100_000]);
+    expect(sentKeys(f)).toEqual(Array(4).fill("order-7"));
+  });
+
+  it("submitAll does not retry a 429 that followed a resend", async () => {
+    const file = await tempFile();
+    const f = fetchScript((n) => {
+      if (n === 1) throw new TypeError("fetch failed");
+      return rateLimited("1");
+    });
+
+    const { result: err } = await withoutSleeping(() =>
+      client(f).submitAll([file]).catch((e: unknown) => e),
+    );
+
+    expect(err).toBeInstanceOf(RateLimitedError);
+    const limited = err as RateLimitedError;
+    // The caller cannot rebuild the batch's request, so the advice is to look first.
+    expect(limited.message).toContain("may already have created its job — find it with listJobs()");
+    expect(limited.message).not.toContain("resend with the same idempotencyKey");
+    expect(limited.batchPaths).toEqual([file]);
+    expect(f.calls).toHaveLength(11); // not another round of batch-level retries
+    expect(limited.idempotencyKey).toBe(sentKeys(f)[0]);
+  });
+
+  it("leaves batchPaths unset on an ordinary 429", async () => {
+    const file = await tempFile();
+    const f = fetchScript(() => rateLimited());
+
+    const { result: err } = await withoutSleeping(() =>
+      client(f).submit([file]).catch((e: unknown) => e),
+    );
+
+    expect((err as RateLimitedError).batchPaths).toBeUndefined();
   });
 
   it("says a job was made when a mismatch follows a lost attempt", async () => {
@@ -1579,9 +1749,10 @@ describe("submitAll rate limiting", () => {
 // per-file limit and destination checks — both must fail before spending money
 // --------------------------------------------------------------------------- //
 describe("per-file limit", () => {
-  it("refuses a single file over the per-file limit", async () => {
-    // It fits the 90MB request cap, but the server rejects it every time.
-    const big = await sparseFile("big.pdf", MAX_FILE_BYTES + 1);
+  it("refuses a PDF over the per-file limit", async () => {
+    // Without the optional renderer, a PDF over its cap is refused locally, and the
+    // error says what would have helped.
+    const big = await sparseFile("big.pdf", MAX_PDF_FILE_BYTES + 1);
     const f = fetchScript(() => {
       throw new Error("no HTTP request should have been made");
     });
@@ -1591,17 +1762,70 @@ describe("per-file limit", () => {
     expect(err).toBeInstanceOf(InvalidFileError);
     expect((err as InvalidFileError).code).toBe("INVALID_FILE");
     expect((err as Error).message).toContain("big.pdf");
+    expect((err as Error).message).toContain("npm install @hyzyla/pdfium");
     expect(f.calls).toHaveLength(0);
   });
 
+  it("takes a PDF over the image cap", async () => {
+    // PDFs have their own cap: a 40MB PDF is over the 35MB image cap and well under
+    // the PDF one, so it goes out as it is.
+    const doc = await sparseFile("doc.pdf", 40 * 1024 * 1024);
+    const f = fetchScript(() => json(201, { jobId: "j", status: "pending" }));
+
+    await client(f).submit([doc]);
+
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("refuses a large file named as a PDF that does not start with %PDF-", async () => {
+    // Only a PDF may be over the image cap, and a PDF is told by its first bytes.
+    const fake = join(dir, "scan.pdf");
+    await writeFile(fake, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await truncate(fake, 36 * 1024 * 1024);
+    const f = fetchScript(() => json(201, { jobId: "j", status: "pending" }));
+
+    for (const call of [
+      () => client(f).submit([fake]),
+      () => client(f).submitAll([fake]),
+    ]) {
+      const err = await call().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(InvalidFileError);
+      expect((err as InvalidFileError).code).toBe("INVALID_FILE");
+      expect((err as InvalidFileError).message).toContain("%PDF-");
+    }
+    expect(f.calls).toHaveLength(0);
+  });
+
+  it("does not look inside a small file named as a PDF", async () => {
+    // Under the image cap the file may be anything the service accepts; it judges.
+    const small = join(dir, "a.pdf");
+    await writeFile(small, "not a pdf at all");
+    const f = fetchScript(() => json(201, { jobId: "j", status: "pending" }));
+
+    await client(f).submit([small]);
+
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("takes a PDF exactly on its cap", async () => {
+    const doc = await sparseFile("doc.pdf", MAX_PDF_FILE_BYTES);
+    const f = fetchScript(() => json(201, { jobId: "j", status: "pending" }));
+
+    await client(f).submit([doc]);
+
+    expect(f.calls).toHaveLength(1);
+  });
+
   it("refuses it in submitAll too, instead of planning a doomed batch", async () => {
-    const big = await sparseFile("big.pdf", MAX_FILE_BYTES + 1);
+    const big = await sparseFile("big.pdf", MAX_PDF_FILE_BYTES + 1);
     const img = await tempFile("a.png");
     const f = fetchScript(() => {
       throw new Error("no HTTP request should have been made");
     });
 
-    await expect(client(f).submitAll([img, big])).rejects.toBeInstanceOf(InvalidFileError);
+    const err = await client(f).submitAll([img, big]).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(InvalidFileError);
+    expect((err as Error).message).toContain("@hyzyla/pdfium");
     expect(f.calls).toHaveLength(0); // the good file isn't submitted either
   });
 });
@@ -1625,8 +1849,8 @@ describe("convertAll destination", () => {
 // PDF pages, and a destination that only *looks* usable
 // --------------------------------------------------------------------------- //
 describe("PDF pages in submit", () => {
-  it("counts a PDF as a page, so 50 images plus one is refused", async () => {
-    // 50 images is exactly the limit; any PDF alongside makes it at least 51, so
+  it("counts a PDF as a page, so a full job of images plus one is refused", async () => {
+    // 100 images is exactly the limit; any PDF alongside makes it at least 101, so
     // the server would reject it every time. Refuse locally, send nothing.
     const files = await manyImages(MAX_PAGES_PER_JOB);
     files.push(await tempFile("doc.pdf"));
@@ -1637,12 +1861,12 @@ describe("PDF pages in submit", () => {
     const err = await client(f).submit(files).catch((e: unknown) => e);
 
     expect(err).toBeInstanceOf(TooManySlidesError);
-    expect((err as Error).message).toContain("at least 51");
+    expect((err as Error).message).toContain(`at least ${MAX_PAGES_PER_JOB + 1}`);
     expect(f.calls).toHaveLength(0);
   });
 
-  it("still accepts 49 images plus one PDF", async () => {
-    // The guard must not over-reach: 49 + 1 is exactly 50 at the lower bound.
+  it("still accepts a full job less one image plus one PDF", async () => {
+    // The guard must not over-reach: 99 + 1 is exactly 100 at the lower bound.
     const files = await manyImages(MAX_PAGES_PER_JOB - 1);
     files.push(await tempFile("doc.pdf"));
     const f = fetchSequence(json(201, { jobId: "j", status: "pending" }));
@@ -3026,6 +3250,26 @@ describe("idle timeout", () => {
 
     expect(job.jobId).toBe("job_slow");
     expect(Date.now() - started).toBeGreaterThan(IDLE_MS);
+  });
+
+  it("waits past the idle budget for a submission's answer once the body is in", async () => {
+    // Nothing moves while the service works on a submission — it may take minutes
+    // before it answers — so that wait is on its own, longer budget. Here the answer
+    // comes three idle budgets after the last byte; the upload must not be given up
+    // on, and must not be resent either.
+    const pdf = await sparseFile("answered-late.pdf", 256 * 1024);
+    const f = uploadingFetch(1, Infinity, 3 * IDLE_MS);
+    const started = Date.now();
+
+    const job = await impatientClient(f).submit([pdf]);
+
+    expect(job.jobId).toBe("job_slow");
+    expect(f.calls).toHaveLength(1);
+    expect(Date.now() - started).toBeGreaterThan(3 * IDLE_MS);
+  });
+
+  it("holds a submission's answer to at least 900 seconds", () => {
+    expect(SUBMIT_ANSWER_MIN_TIMEOUT_MS).toBe(900_000);
   });
 
   it("gives up on a download that stops arriving", async () => {

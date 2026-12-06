@@ -274,7 +274,7 @@ export interface SubmitOptions extends SubmitAllOptions {
    * Convert only these pages, e.g. `"1-3, 7"`. Page numbers run across the whole
    * submission in order — an image is one page, a PDF its page count — so with a
    * single PDF they are the PDF's own. Only the selected pages are charged and count
-   * towards the 50-page limit; the PDF itself may be longer.
+   * towards the 100-page limit; the PDF itself may be longer.
    */
   pages?: string;
   /**
